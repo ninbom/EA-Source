@@ -13,6 +13,7 @@
 #include "..\Core\BiasEngine.mqh"
 #include "..\Core\POIEngine.mqh"
 #include "..\Core\M5ExecutionEngine.mqh"
+#include "..\Core\RiskManager.mqh"
 
 // ---------------------------------------------------------------------------
 // Test harness
@@ -1661,6 +1662,475 @@ void TestM15Invalidation()
 }
 
 // ---------------------------------------------------------------------------
+// Task 5 — Risk layer (Core/RiskManager.mqh).
+//
+// The core is pure: the tests build SymProps/AcctProps/Decision directly from
+// literals (no AccountInfo*, no SymbolInfo*, no bars, no terminal calls) and
+// assert the exact RiskResult and lot. Every refusal vector is constructed so
+// exactly one check fires, and the valid controls prove CalcLot is not just
+// refusing everything.
+// ---------------------------------------------------------------------------
+
+// Runs one CalcLot case and asserts a single exact outcome.
+//   wantWhy == RR_OK : expect ok==true, why==RR_OK, lot==wantLot (1e-9 tol)
+//   refusal          : expect ok==false, why==wantWhy, lot==0.0 (contract)
+// On mismatch `detail` names the case and the actual values; the caller calls
+// Fail(detail)/EndTest/return.
+bool LotCase(const string label, const Decision &d, double fillPrice,
+             const SymProps &sp, const AcctProps &ap,
+             double riskPct, double maxDevPct,
+             ENUM_RISK_RESULT wantWhy, double wantLot, string &detail)
+{
+   double lot = -1.0;
+   ENUM_RISK_RESULT why = RR_OK;
+   bool ok = CalcLot(d, fillPrice, sp, ap, riskPct, maxDevPct, lot, why);
+
+   if (wantWhy == RR_OK)
+   {
+      if (!ok || why != RR_OK)
+      {
+         detail = label + ": expected RR_OK, got ok=" + (ok ? "true" : "false")
+                + " why=" + RiskResultName(why) + " lot=" + DoubleToString(lot, 8);
+         return false;
+      }
+      if (MathAbs(lot - wantLot) > 1e-9)
+      {
+         detail = label + ": expected lot " + DoubleToString(wantLot, 8)
+                + " (floor to lotStep), got " + DoubleToString(lot, 8);
+         return false;
+      }
+      return true;
+   }
+
+   if (ok || why != wantWhy)
+   {
+      detail = label + ": expected " + RiskResultName(wantWhy) + ", got ok="
+             + (ok ? "true" : "false") + " why=" + RiskResultName(why)
+             + " lot=" + DoubleToString(lot, 8);
+      return false;
+   }
+   if (lot != 0.0)
+   {
+      detail = label + ": refusal must set lot=0.0, got " + DoubleToString(lot, 8);
+      return false;
+   }
+   return true;
+}
+
+// ---------------------------------------------------------------------------
+// TestLotMath — the sizing formula and floor-to-step (R3).
+//
+// Primary vector (synthetic snapshots, no broker/terminal data):
+//   balance 10000, riskPct 0.01 -> riskMoney 100
+//   tickSize 0.01, tickValue 0.01 -> valuePerPrice 1.0 (per 1.0 price per lot)
+//   fill 120.00, SL 99.70 -> slDist 20.3
+//   lotRaw = 100 / (20.3 * 1.0) = 4.926108...
+//   lot = floor(4.926108... / 0.01) * 0.01 = 4.92
+// Round-to-step would give 4.93, so this vector distinguishes FLOOR from ROUND
+// and lotRaw is deliberately not an exact multiple of lotStep.
+//
+// BRIEF ARITHMETIC SLIP (documented; R3): the brief's expected 0.50 is wrong.
+// With its own numbers (riskMoney 100, slDist 20.0, valuePerPrice 1.0, step
+// 0.01) the formula yields 5.00. The formula is authoritative; the test asserts
+// the formula's value on a non-boundary vector above and does not chase 0.50.
+// ---------------------------------------------------------------------------
+void TestLotMath()
+{
+   BeginTest("TestLotMath");
+
+   SymProps sp;
+   sp.symbol        = "RISK_TEST";
+   sp.point         = 0.01;
+   sp.tickSize      = 0.01;
+   sp.tickValue     = 0.01;     // -> valuePerPrice 1.0 per 1.0 price per lot
+   sp.contractSize  = 1.0;
+   sp.lotMin        = 0.01;
+   sp.lotMax        = 100.0;
+   sp.lotStep       = 0.01;
+   sp.stopsLevel    = 0;        // the SL distance is far larger; not decisive
+   sp.freezeLevel   = 0;
+   sp.digits        = 2;
+
+   AcctProps ap;
+   ap.balance      = 10000.0;
+   ap.equity       = 10000.0;
+   ap.marginFree   = 1000000.0;
+   ap.marginPerLot = 0.0;       // margin is not the deciding check here
+
+   Decision d;
+   d.dir           = DIR_BUY;
+   d.pullbackLow   = 99.70;
+   d.swingLevel    = 120.0;
+   d.slPrice       = 99.70;
+   d.barIndex      = 0;
+   d.barTime       = 0;
+   d.triggerPrice  = 120.00;    // fill == trigger -> no deviation
+   d.valid         = true;
+
+   string detail = "";
+
+   // Primary: 4.92, floor (not 4.93 round, and not the brief's 0.50 typo).
+   if (!LotCase("TestLotMath primary floor-to-step", d, 120.00, sp, ap,
+                0.01, 0.05, RR_OK, 4.92, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   // R3 fallback: tickSize == 0 uses contractSize (valuePerPrice 1.0), giving
+   // the same 4.92. This pins the fallback and shows tickSize 0 is not "bad".
+   SymProps spFallback = sp;
+   spFallback.tickSize     = 0.0;
+   spFallback.tickValue    = 0.0;
+   spFallback.contractSize = 1.0;   // valuePerPrice = 1.0
+   if (!LotCase("TestLotMath tickSize-0 fallback to contractSize", d, 120.00, spFallback, ap,
+                0.01, 0.05, RR_OK, 4.92, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   // Remaining refusal codes (not the named tests) are reachable and checked:
+   // above max lot, no free margin, bad symbol (empty and zero lotStep).
+   SymProps spMax = sp;
+   spMax.lotMax = 0.01;          // sized 4.92 > 0.01
+   if (!LotCase("TestLotMath above max lot", d, 120.00, spMax, ap,
+                0.01, 0.05, RR_ABOVE_MAX_LOT, 0.0, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   AcctProps apMargin = ap;
+   apMargin.marginPerLot = 1000.0;
+   apMargin.marginFree   = 1000.0;   // 4.92 * 1000 = 4920 > 1000
+   if (!LotCase("TestLotMath no free margin", d, 120.00, sp, apMargin,
+                0.01, 0.05, RR_NO_FREE_MARGIN, 0.0, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   SymProps spBadSymbol = sp;
+   spBadSymbol.symbol = "";
+   if (!LotCase("TestLotMath bad symbol (empty)", d, 120.00, spBadSymbol, ap,
+                0.01, 0.05, RR_BAD_SYMBOL, 0.0, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   SymProps spBadStep = sp;
+   spBadStep.lotStep = 0.0;
+   if (!LotCase("TestLotMath bad symbol (zero lotStep)", d, 120.00, spBadStep, ap,
+                0.01, 0.05, RR_BAD_SYMBOL, 0.0, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// TestBelowMinLot — huge SL -> floored lot below the minimum.
+//
+// fill 323.00, SL 120.00 -> slDist 203.0; tickValue 1.0 per 0.01 ->
+// valuePerPrice 100; riskMoney 100 -> lotRaw = 100/(203*100) = 0.004926...
+// floor(0.004926.../0.01) = 0 -> lot 0.00 < lotMin 0.01 -> RR_BELOW_MIN_LOT.
+//
+// The brief's "SL 1000 -> below min" is not self-consistent with the formula and
+// a 0.01 minimum: 100/(1000*valuePerPrice) is >= 0.01 for any typical
+// valuePerPrice, so SL 1000 would NOT cross a 0.01 minimum. This vector uses an
+// equally huge SL (203.0) that does force the floored lot to zero, keeping the
+// intended refusal and the exact formula.
+// ---------------------------------------------------------------------------
+void TestBelowMinLot()
+{
+   BeginTest("TestBelowMinLot");
+
+   SymProps sp;
+   sp.symbol       = "RISK_TEST";
+   sp.point        = 0.01;
+   sp.tickSize     = 0.01;
+   sp.tickValue    = 1.0;      // -> valuePerPrice 100.0
+   sp.contractSize = 1.0;
+   sp.lotMin       = 0.01;
+   sp.lotMax       = 100.0;
+   sp.lotStep      = 0.01;
+   sp.stopsLevel   = 0;
+   sp.freezeLevel  = 0;
+   sp.digits       = 2;
+
+   AcctProps ap;
+   ap.balance      = 10000.0;
+   ap.equity       = 10000.0;
+   ap.marginFree   = 1000000.0;
+   ap.marginPerLot = 0.0;
+
+   Decision d;
+   d.dir           = DIR_BUY;
+   d.pullbackLow   = 120.00;
+   d.swingLevel    = 323.0;
+   d.slPrice       = 120.00;
+   d.barIndex      = 0;
+   d.barTime       = 0;
+   d.triggerPrice  = 323.00;    // fill == trigger -> no deviation
+   d.valid         = true;
+
+   string detail = "";
+   if (!LotCase("TestBelowMinLot huge SL -> 0.00 < 0.01", d, 323.00, sp, ap,
+                0.01, 0.05, RR_BELOW_MIN_LOT, 0.0, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// TestSlTooClose — SL distance below the broker stop level.
+//
+// stopsLevel 20 (points), point 0.01, so the guard is (slDist / 0.01) < 20.
+//   Refusal: fill 100.10, SL 100.00 -> 10 points < 20 -> RR_SL_TOO_CLOSE.
+//            The size alone would be valid (100/(0.10*100) = 10 lots), so this
+//            is the only refusal.
+//   Control: fill 100.27, SL 100.00 -> 27 points >= 20 -> RR_OK, lot
+//            100/(0.27*100) = 3.70. This pins the POINT CONVERSION: the brief's
+//            "slDist * sp.point < stopsLevel" would compute 0.27*0.01 = 0.0027 <
+//            20 and wrongly refuse this valid trade, so this control fails if
+//            the product form is used instead of slDist / sp.point.
+// ---------------------------------------------------------------------------
+void TestSlTooClose()
+{
+   BeginTest("TestSlTooClose");
+
+   SymProps sp;
+   sp.symbol       = "RISK_TEST";
+   sp.point        = 0.01;
+   sp.tickSize     = 0.01;
+   sp.tickValue    = 1.0;      // -> valuePerPrice 100.0
+   sp.contractSize = 1.0;
+   sp.lotMin       = 0.01;
+   sp.lotMax       = 100.0;
+   sp.lotStep      = 0.01;
+   sp.stopsLevel   = 20;       // 20 points
+   sp.freezeLevel  = 0;
+   sp.digits       = 2;
+
+   AcctProps ap;
+   ap.balance      = 10000.0;
+   ap.equity       = 10000.0;
+   ap.marginFree   = 1000000.0;
+   ap.marginPerLot = 0.0;
+
+   Decision d;
+   d.dir           = DIR_BUY;
+   d.pullbackLow   = 100.00;
+   d.swingLevel    = 100.27;
+   d.slPrice       = 100.00;
+   d.barIndex      = 0;
+   d.barTime       = 0;
+   d.triggerPrice  = 100.10;
+   d.valid         = true;
+
+   string detail = "";
+   if (!LotCase("TestSlTooClose 10 points < 20", d, 100.10, sp, ap,
+                0.01, 0.05, RR_SL_TOO_CLOSE, 0.0, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   // Conversion control: 27 points >= 20 must be accepted at 3.70 lots.
+   d.triggerPrice = 100.27;
+   if (!LotCase("TestSlTooClose 27 points >= 20 (division control)", d, 100.27, sp, ap,
+                0.01, 0.05, RR_OK, 3.70, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// TestBeyondDeviation — |fill - trigger| > maxDevPct * slDist -> refusal.
+//
+// stopsLevel 5 (points). Refusal: SL 100.00, trigger 100.00, fill 102.50 ->
+// slDist 2.50 (250 points, valid size 0.40 lots), allowed deviation
+// 0.05*2.50 = 0.125, actual 2.50 > 0.125 -> RR_BEYOND_DEVIATION. The SL and
+// size are otherwise valid, so this is the only refusal.
+// Control: same SL/size geometry, fill == trigger -> deviation 0 -> RR_OK,
+// lot 100/(0.10*100) = 10.00.
+// ---------------------------------------------------------------------------
+void TestBeyondDeviation()
+{
+   BeginTest("TestBeyondDeviation");
+
+   SymProps sp;
+   sp.symbol       = "RISK_TEST";
+   sp.point        = 0.01;
+   sp.tickSize     = 0.01;
+   sp.tickValue    = 1.0;      // -> valuePerPrice 100.0
+   sp.contractSize = 1.0;
+   sp.lotMin       = 0.01;
+   sp.lotMax       = 100.0;
+   sp.lotStep      = 0.01;
+   sp.stopsLevel   = 5;
+   sp.freezeLevel  = 0;
+   sp.digits       = 2;
+
+   AcctProps ap;
+   ap.balance      = 10000.0;
+   ap.equity       = 10000.0;
+   ap.marginFree   = 1000000.0;
+   ap.marginPerLot = 0.0;
+
+   Decision d;
+   d.dir           = DIR_BUY;
+   d.pullbackLow   = 100.00;
+   d.swingLevel    = 102.50;
+   d.slPrice       = 100.00;
+   d.barIndex      = 0;
+   d.barTime       = 0;
+   d.triggerPrice  = 100.00;
+   d.valid         = true;
+
+   string detail = "";
+   if (!LotCase("TestBeyondDeviation 2.50 vs allowed 0.125", d, 102.50, sp, ap,
+                0.01, 0.05, RR_BEYOND_DEVIATION, 0.0, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   // Control: fill == trigger -> RR_OK, 10.00 lots.
+   d.triggerPrice = 100.10;
+   if (!LotCase("TestBeyondDeviation fill==trigger control", d, 100.10, sp, ap,
+                0.01, 0.05, RR_OK, 10.00, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// TestAtOrBeyondSl — an order whose price is at or behind the SL is not sent.
+//
+// BUY: refuse when fill <= slPrice (at SL 100.00 or below 99.50).
+// SELL: refuse when fill >= slPrice (at SL 100.00 or above 100.50), because a
+//       short's protective stop is above its entry.
+// This check must precede the lot math: at fill == slPrice, slDist == 0 would
+// divide by zero there, so the refusal reason is pinned.
+// Controls: BUY 100.10 > SL 100.00 and SELL 99.90 < SL 100.00 are valid,
+// 10.00 lots each (slDist 0.10 = 10 points >= stopsLevel 5; 100/(0.10*100)=10).
+// ---------------------------------------------------------------------------
+void TestAtOrBeyondSl()
+{
+   BeginTest("TestAtOrBeyondSl");
+
+   SymProps sp;
+   sp.symbol       = "RISK_TEST";
+   sp.point        = 0.01;
+   sp.tickSize     = 0.01;
+   sp.tickValue    = 1.0;      // -> valuePerPrice 100.0
+   sp.contractSize = 1.0;
+   sp.lotMin       = 0.01;
+   sp.lotMax       = 100.0;
+   sp.lotStep      = 0.01;
+   sp.stopsLevel   = 5;
+   sp.freezeLevel  = 0;
+   sp.digits       = 2;
+
+   AcctProps ap;
+   ap.balance      = 10000.0;
+   ap.equity       = 10000.0;
+   ap.marginFree   = 1000000.0;
+   ap.marginPerLot = 0.0;
+
+   Decision d;
+   d.dir           = DIR_BUY;
+   d.pullbackLow   = 100.00;
+   d.swingLevel    = 100.00;
+   d.slPrice       = 100.00;
+   d.barIndex      = 0;
+   d.barTime       = 0;
+   d.triggerPrice  = 100.00;
+   d.valid         = true;
+
+   string detail = "";
+
+   if (!LotCase("TestAtOrBeyondSl BUY at SL", d, 100.00, sp, ap,
+                0.01, 0.05, RR_AT_OR_BEYOND_SL, 0.0, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+   if (!LotCase("TestAtOrBeyondSl BUY below SL", d, 99.50, sp, ap,
+                0.01, 0.05, RR_AT_OR_BEYOND_SL, 0.0, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   d.dir = DIR_SELL;
+   if (!LotCase("TestAtOrBeyondSl SELL at SL", d, 100.00, sp, ap,
+                0.01, 0.05, RR_AT_OR_BEYOND_SL, 0.0, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+   if (!LotCase("TestAtOrBeyondSl SELL above SL", d, 100.50, sp, ap,
+                0.01, 0.05, RR_AT_OR_BEYOND_SL, 0.0, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   // Positive controls.
+   d.dir = DIR_BUY;
+   d.triggerPrice = 100.10;
+   if (!LotCase("TestAtOrBeyondSl BUY control", d, 100.10, sp, ap,
+                0.01, 0.05, RR_OK, 10.00, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   d.dir = DIR_SELL;
+   d.triggerPrice = 99.90;
+   if (!LotCase("TestAtOrBeyondSl SELL control", d, 99.90, sp, ap,
+                0.01, 0.05, RR_OK, 10.00, detail))
+   {
+      Fail(detail);
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
 // Summary.
 // ---------------------------------------------------------------------------
 bool RunAll()
@@ -1689,6 +2159,12 @@ bool RunAll()
    TestEntrySequence();
    TestFvgStageRunningLow();
    TestM15Invalidation();
+
+   TestLotMath();
+   TestBelowMinLot();
+   TestSlTooClose();
+   TestBeyondDeviation();
+   TestAtOrBeyondSl();
 
    int passed = 0;
    for (int i = 0; i < g_n; i++)

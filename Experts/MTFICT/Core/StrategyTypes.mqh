@@ -46,6 +46,10 @@ struct AcctProps
    double balance;
    double equity;
    double marginFree;
+   // R2: the EA fills this via OrderCalcMargin(_Symbol, type, symbol, 1.0, price, ...)
+   // for 1.0 lot; the pure RiskManager core only compares lot*marginPerLot <= marginFree.
+   // No margin calculator lives in the core (MQL5 margin needs the trade server).
+   double marginPerLot;
 };
 
 // ---------------------------------------------------------------------------
@@ -159,6 +163,11 @@ struct Decision
    int       barIndex;    // retest bar index in the m5 array passed to Evaluate
    datetime  barTime;     // retest bar open time
    bool      valid;       // true only when this is a fresh entry intent
+   // R1: decision-time entry price. The risk layer's deviation check uses it.
+   // The EA/engine MUST populate it before CalcLot. The M5 engine's EmitEntry
+   // does not set it yet (T7 wiring responsibility); if it is left 0.0 and
+   // maxDevPct > 0, every size is refused as BEYOND_DEVIATION (fail-safe).
+   double    triggerPrice;
 };
 
 // ---------------------------------------------------------------------------
