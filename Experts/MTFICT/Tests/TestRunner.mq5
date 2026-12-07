@@ -3207,6 +3207,298 @@ void TestGateLogCompleteness()
 }
 
 // ---------------------------------------------------------------------------
+// Final-review fix-wave tests.
+//
+// I2 (pure): a bias block must reset an ACTIVE Setup to Idle so a new pullback
+// must form after the bias agrees; a stale FVG/retest must not be continued.
+// I4 (pure): mirrored SELL M5 chain -> exactly one DIR_SELL entry at bar 17 with
+//           slPrice = runningHigh(111) + buffer(0.25) = 111.25.
+// M5 (pure): DiagnosticsInit fails CLOSED on a non-empty headerless CSV and
+//           does not modify it.
+// ---------------------------------------------------------------------------
+
+// Vertical mirror of a BUY chain into a SELL chain: x -> C - x. The OHLC stays
+// well formed (h' = C - l >= l' = C - h). The M15 POI must be mirrored too
+// (the test builds the bearish FVG directly).
+void MirrorBearish(const Bar &src[], Bar &out[], double c)
+{
+   int n = ArraySize(src);
+   ArrayResize(out, n);
+   for (int i = 0; i < n; i++)
+   {
+      out[i].t = src[i].t;
+      out[i].o = c - src[i].o;
+      out[i].h = c - src[i].l;
+      out[i].l = c - src[i].h;
+      out[i].c = c - src[i].c;
+   }
+}
+
+// Bearish M15 FVG zone [109,110]: bar0.low = 110 (top edge), bar2.high = 109
+// (bottom edge). Bar0 is bearish so no order block is emitted for the impulse.
+void BuildTestM15Sell(Bar &out[])
+{
+   ArrayResize(out, 3);
+   SetBar(out[0], 111.0, 112.0, 110.0, 110.0);   // bearish impulse; low 110
+   SetBar(out[1], 109.0, 110.0, 108.0, 109.0);    // context
+   SetBar(out[2], 109.0, 109.0, 107.0, 108.0);    // high 109 < bar0.low 110 -> [109,110]
+   StampBars(out, 3, D'2026.01.05 00:00', 900);
+}
+
+// I2: active Setup + conflicting bias -> Setup reset to Idle, no entry; the
+// resume bar (inside the OLD FVG zone but above the M15 POI) must NOT enter from
+// the pre-confirm FVG/retest, proving a fresh pullback is required.
+void TestBiasBlockResetsSetup()
+{
+   BeginTest("TestBiasBlockResetsSetup");
+
+   Config cfg = TestCfg(100);
+   StrategyEngine eng;
+   StrategyInit(eng, cfg);
+
+   Bar base[];
+   BuildFullChain(base);                       // 18 bars; the normal entry is at 17
+
+   Bar full19[19];
+   for (int k = 0; k < 18; k++)
+      full19[k] = base[k];
+   full19[18] = base[17];                      // same retest-like bar, later time
+   full19[18].t = base[17].t + 300;
+
+   Bar h4[];     BuildBullBiasBars(h4);
+   Bar h1bull[]; BuildBullBiasBars(h1bull);
+   Bar h1bear[]; BuildBearBiasBars(h1bear);
+   Bar m15[];    BuildTestM15(m15);
+   POI poi;
+   if (!SelectTestPoi(m15, poi))
+   {
+      Fail("fixture: no M15 POI for the I2 test");
+      EndTest();
+      return;
+   }
+
+   GateLog   log;
+   StrategyResult sr;
+
+   // Bars 0..16: agreeing bias -> the chain reaches FVG at bar 16 (active).
+   for (int k = 0; k <= 16; k++)
+   {
+      Bar prefix[];
+      ArrayResize(prefix, k + 1);
+      for (int j = 0; j <= k; j++)
+         prefix[j] = full19[j];
+      ArrayResize(log.recs, 0);
+      StrategyStep(eng, prefix, m15, h4, h1bull, poi, cfg, 2, log, sr);
+      if (sr.entry)
+      {
+         Fail("unexpected entry before the bias block at bar " + IntegerToString(k));
+         EndTest();
+         return;
+      }
+   }
+   if (eng.setup.state != SS_FVG)
+   {
+      Fail("fixture: expected an active FVG setup at bar 16, got "
+           + StateName(eng.setup.state));
+      EndTest();
+      return;
+   }
+
+   // Bar 17: conflicting bias -> no entry, biasBlocked, and the active setup
+   // must be reset to Idle (I2).
+   {
+      Bar prefix[];
+      ArrayResize(prefix, 18);
+      for (int j = 0; j < 18; j++)
+         prefix[j] = full19[j];
+      ArrayResize(log.recs, 0);
+      StrategyStep(eng, prefix, m15, h4, h1bear, poi, cfg, 2, log, sr);
+
+      if (sr.entry)
+      {
+         Fail("bias-conflict bar must not enter");
+         EndTest();
+         return;
+      }
+      if (!sr.biasBlocked)
+      {
+         Fail("expected biasBlocked=true on the conflict bar");
+         EndTest();
+         return;
+      }
+      if (eng.setup.state != SS_IDLE)
+      {
+         Fail("bias block must reset an active setup to Idle; got "
+              + StateName(eng.setup.state));
+         EndTest();
+         return;
+      }
+   }
+
+   // Bar 18: resume with an agreeing bias on a bar inside the OLD FVG zone but
+   // far above the M15 POI. Without the I2 reset the frozen FVG setup would
+   // confirm/enter here; with it, the setup is Idle and bar 18 does not touch
+   // the POI -> no entry.
+   {
+      Bar prefix[];
+      ArrayResize(prefix, 19);
+      for (int j = 0; j < 19; j++)
+         prefix[j] = full19[j];
+      ArrayResize(log.recs, 0);
+      StrategyStep(eng, prefix, m15, h4, h1bull, poi, cfg, 2, log, sr);
+
+      if (sr.entry)
+      {
+         Fail("resume bar must not enter from a pre-confirm FVG/retest after the bias reset");
+         EndTest();
+         return;
+      }
+   }
+
+   EndTest();
+}
+
+// I4: mirrored SELL M5 chain -> exactly one entry at bar 17, DIR_SELL, and
+// slPrice = runningHigh(111) + buffer(0.25) = 111.25. The H4/H1 bias is bullish
+// while the POI/M5 is bearish (the documented I1 counter-trend limitation: the
+// H4/H1-only gate intentionally does not filter POI direction).
+void TestSellEntryChain()
+{
+   BeginTest("TestSellEntryChain");
+
+   Config cfg = TestCfg(100);
+   StrategyEngine eng;
+   StrategyInit(eng, cfg);
+
+   Bar bull[];
+   BuildFullChain(bull);                       // 18-bar BUY chain
+   Bar sell[];
+   MirrorBearish(bull, sell, 210.0);           // vertical mirror -> SELL chain
+
+   Bar m15[];
+   BuildTestM15Sell(m15);
+   POI poi;
+   if (!SelectTestPoi(m15, poi) || poi.bullish || poi.kind != POI_FVG)
+   {
+      Fail("fixture: expected one unmitigated bearish M15 FVG");
+      EndTest();
+      return;
+   }
+
+   Bar h4[];
+   BuildBullBiasBars(h4);
+   Bar h1[];
+   BuildBullBiasBars(h1);
+
+   int      entryBar   = -1;
+   int      entryCount = 0;
+   Decision last;
+   last.dir = DIR_NONE;
+
+   for (int k = 0; k < ArraySize(sell); k++)
+   {
+      Bar prefix[];
+      ArrayResize(prefix, k + 1);
+      for (int j = 0; j <= k; j++)
+         prefix[j] = sell[j];
+
+      GateLog   log;
+      StrategyResult sr;
+      ArrayResize(log.recs, 0);
+      StrategyStep(eng, prefix, m15, h4, h1, poi, cfg, 2, log, sr);
+
+      if (sr.entry)
+      {
+         entryBar   = k;
+         entryCount++;
+         last       = sr.decision;
+      }
+   }
+
+   if (entryCount != 1)
+   {
+      Fail("expected exactly one SELL entry, got " + IntegerToString(entryCount)
+           + " (bar " + IntegerToString(entryBar) + ")");
+      EndTest();
+      return;
+   }
+   if (entryBar != 17)
+   {
+      Fail("expected the SELL entry at bar 17, got bar " + IntegerToString(entryBar));
+      EndTest();
+      return;
+   }
+   if (last.dir != DIR_SELL)
+   {
+      Fail("expected DIR_SELL, got " + DirToString(last.dir));
+      EndTest();
+      return;
+   }
+   // The mirrored sweep high is 111 (bar 4/5 high = 210 - 99); the entry stop is
+   // the running high + the 0.25 buffer.
+   if (MathAbs(last.slPrice - 111.25) > 1e-9)
+   {
+      Fail("expected SELL slPrice = runningHigh(111) + buffer(0.25) = 111.25, got "
+           + DoubleToString(last.slPrice, 5));
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// M5: a non-empty but headerless CSV must make DiagnosticsInit fail CLOSED and
+// must not be modified (no header prepended, no rows appended).
+void TestDiagnosticsFailClosedHeaderless()
+{
+   BeginTest("TestDiagnosticsFailClosedHeaderless");
+
+   int seq = g_diagTestSeq++;
+   string path = "MTFICT_diag_headerless_" + IntegerToString(GetTickCount()) + "_"
+               + IntegerToString(seq) + ".csv";
+   FileDelete(path);
+
+   int h = FileOpen(path, FILE_WRITE | FILE_TXT);
+   if (h == INVALID_HANDLE)
+   {
+      Fail("cannot create the headerless temp CSV");
+      EndTest();
+      return;
+   }
+   FileWrite(h, "not,a,header,row\r\n");
+   FileClose(h);
+
+   if (DiagnosticsInit(path))
+   {
+      Fail("DiagnosticsInit must return false for a non-empty headerless CSV (fail closed)");
+      EndTest();
+      return;
+   }
+
+   // The file must be unchanged: still starts with the data line, no header.
+   string first = "";
+   int rh = FileOpen(path, FILE_READ | FILE_TXT);
+   if (rh == INVALID_HANDLE)
+   {
+      Fail("cannot re-read the headerless temp CSV");
+      EndTest();
+      return;
+   }
+   first = FileReadString(rh);
+   FileClose(rh);
+
+   if (StringFind(first, "not,a,header,row") != 0)
+   {
+      Fail("DiagnosticsInit modified a headerless file; first line is: " + first);
+      EndTest();
+      return;
+   }
+
+   FileDelete(path);
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
 // Summary.
 // ---------------------------------------------------------------------------
 bool RunAll()
@@ -3248,6 +3540,11 @@ bool RunAll()
    Test3RPlan();
 
    TestGateLogCompleteness();
+
+   // Final-review fix-wave additions (I2 reset, I4 SELL chain, M5 headerless fail-closed).
+   TestBiasBlockResetsSetup();
+   TestSellEntryChain();
+   TestDiagnosticsFailClosedHeaderless();
 
    int passed = 0;
    for (int i = 0; i < g_n; i++)

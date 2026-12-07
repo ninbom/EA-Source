@@ -48,7 +48,7 @@ input double InpBER                  = 1.0;       // 3R: move remainder to BE at
 input double InpTrailStartR          = 1.0;       // 3R: start trailing after this R (strict)
 input double InpTrailStep            = 0.50;      // 3R: trail step, PRICE UNITS
 input int    InpMaxTradesPerDay      = 5;         // Max closed positions per server day
-input double InpMaxDailyLossPct      = 2.0;       // Max daily loss, % of day-start equity (0-100)
+input double InpMaxDailyLossPct      = 2.0;       // Max daily loss, % of day-start equity (>0-100)
 input bool   InpUseBE                = true;      // 3R: enable breakeven at InpBER
 input bool   InpUseTrail             = true;      // 3R: enable trailing after InpTrailStartR
 input bool   InpUseDiscountFilter    = false;     // Optional: require BUY retest in discount / SELL in premium (default off)
@@ -460,6 +460,11 @@ void OnTick()
    g_lastEvaluatedM5 = g_m5Last;
 
    bool inPosition = HasOwnPosition();
+   if (inPosition)
+      // I3: one CSV row per evaluated M5 bar while a position is open, so the
+      // diagnostics are complete even though the M5 chain is skipped (management
+      // still runs via Manage). The open/close transition rows remain below.
+      LogLifecycle("InPosition", "position with this magic open; M5 chain skipped this bar (management continues)");
    if (inPosition != g_wasInPosition)
    {
       LogLifecycle(inPosition ? "POSITION_OPEN" : "POSITION_CLOSE",

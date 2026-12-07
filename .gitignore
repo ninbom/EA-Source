@@ -4,3 +4,4 @@ MetaTrader/
 *.exe
 *.ex5
 build.log
+_build_*.log

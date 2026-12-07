@@ -123,7 +123,7 @@ How to observe: attach to a demo chart (or use the tester and read the Experts/I
 - The two runs together cover the full available history: **dev = the earliest contiguous portion**, **held-out = the latest contiguous portion**, disjoint and adjacent (or with a recorded gap). Record the exact start/end date-time of each run and the boundary.
 - Fix the split **before** the held-out run and before looking at held-out results. A deterministic rule (e.g., a pre-chosen boundary date, or the first 70% / last 30% of the available bar range) is acceptable; the important thing is that it is recorded and not moved after results.
 - The dev run is where input/parameter changes are allowed (and must be logged). The held-out run uses the **final dev configuration, unmodified, exactly once**.
-- If the held-out result is poor, do **not** re-run the same held-out and call it fixed. Iterate on a **fresh later period** not used in any prior round; log the round (§3.4). If no fresh period exists, the validation is negative/incomplete; do not tune on the judged period.
+- If the held-out result is poor, do **not** re-run the same held-out and call it fixed. Iterate on a **fresh later period** not used in any prior round; log the round (§3.5). If no fresh period exists, the validation is negative/incomplete; do not tune on the judged period.
 - Minimum sensible history: prefer ≥2 years and ≥2 distinct market regimes if available. If the available history is shorter, single-regime, or cannot support the split, **downgrade** the validation and label it as such in §6/§8.9; do not present it as meeting the full protocol.
 - If a full-history smoke run was already done (e.g., the observed pre-fix tester CSV covers 2026.01.01–2026.05.25), record it as context/pre-fix in §9 and do not use it as the held-out judgment. The held-out portion must be judged once with the final configuration.
 
@@ -212,7 +212,7 @@ Each row must name the exact build/inputs. A round that re-uses a previously jud
 
 | run | spread (value + method) | trades | win rate | PF | expectancy | net P/L | max DD | trades surviving | edge persists? |
 |---|---|---|---|---|---|---|---|---|---|
-| primary | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | — | — |
+| primary | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] |
 | doubled | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] |
 | least-favorable | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] | [FILL] |
 
@@ -270,7 +270,7 @@ Deviations to watch for: tester model without real ticks; history shorter/single
 
 **Decision: the optional no-future-data unit test was NOT added to `TestRunner.mq5`.** Reason (sound, not an oversight):
 
-- The harness (`FeedPrefix`/`RunBars` in `TestRunner.mq5`) already drives the thin orchestration (`StrategyStep` → `M5ExecutionEngine::Evaluate`) with an **expanding closed-bar prefix** (bars `0..k`) on every call. The core never receives a bar after the current one; `Evaluate` treats the last element as the new closed bar and the EA passes only the closed series ending at the new bar.
+- The harness (`FeedPrefix`/`RunBars` in `TestRunner.mq5`) drives `M5ExecutionEngine::Evaluate` directly with an **expanding closed-bar prefix** (bars `0..k`) on every call; only the new `TestGateLogCompleteness` drives the thin orchestration (`StrategyStep` → `Evaluate`) with the same expanding prefix. The core never receives a bar after the current one; `Evaluate` treats the last element as the new closed bar and the EA passes only the closed series ending at the new bar.
 - A "full series vs truncated at N, compare bars k<N" test would, with this driver, pass **byte-identical inputs** for every bar k<N (the full run's prefix at k is the same k+1 bars as the truncated run's). The equality would be guaranteed by the driver and could not fail because of lookahead — the future bars are not in the array the core is handed. That would be a tautological test, not evidence of no-lookahead.
 - A genuine orchestration-level test would require changing the reviewed core API to accept an explicit current-bar index (or adding a future-injecting call path) — a source change to reviewed layers, out of scope for a validation task, and not verifiable here without a runtime.
 
@@ -287,7 +287,7 @@ Deviations to watch for: tester model without real ticks; history shorter/single
 2. Open the EA diagnostics CSV. Verify:
    - Line 1 is the exact header: `time,timeframe,stage,gate,value,threshold,passed,short_circuit_reason`.
    - The `time` values are closed M5 bar open times, non-decreasing, with one or more rows per evaluated M5 bar; **no row carries the forming bar's time before that bar closes**.
-   - The first evaluated time is the first closed M5 bar after seeding (not the forming bar), and the last is the last closed bar before the run end.
+   - The EA requires sufficient closed M5/M15 history to seed (it fails init if it cannot seed); the first evaluated time is the first closed M5 bar after seeding (not the forming bar), and the last is the last closed bar before the run end.
    - The number of distinct evaluated M5 times equals the number of M5 bars the EA evaluated (compare with the tester's period/bar count; note the seeded-history behavior).
    - The Experts log shows one evaluation per new closed M5 bar and no evaluation of the forming bar.
 3. Record: PASS/FAIL, the CSV path, the first/last evaluated times, the distinct-time count, and any anomaly. A FAIL here is a stop-and-fix condition (it would indicate a closed-bar/data-feed or logging defect), not a tuning issue.
@@ -388,3 +388,80 @@ Copy the §3.5 table. If no iteration occurred, write "none — initial held-out
 | 0 (T8) | 2026-12-08 | add VALIDATION.md protocol/template; reject risk=0 at init; rebuild/deploy MTFICT.ex5 | n/a (no backtest run by implementer) | n/a | n/a | human to execute §2–§8 |
 
 The implementer did not run the Strategy Tester, the demo account, live ticks, or the 4-week paper, and did not fabricate any metric. Those executions and all numbers are the human's; fill §8 and append any further rounds here.
+---
+
+## 10. Known limitations and accepted boundaries (final-review fix wave)
+
+Recorded for the final whole-branch review. No reviewed layer was re-implemented;
+these are documentation, accepted-risk-boundary, or test-only changes.
+
+### 10.1 I1 窶・H4/H1-only bias gate (documented; no code change)
+The bias gate remains H4-vs-H1 only, per the reviewed T2 interface. It does NOT
+require the agreed H4/H1 direction to match the active M15 POI/M5 direction, so a
+counter-trend M15/M5 setup can pass the gate (the I4 SELL test deliberately uses a
+bullish H4/H1 bias with a bearish POI). This is a known gap vs the design's
+aspirational "HTF direction gates trading". No POI-direction filter was added this
+wave (a strategy-semantics change beyond T2). A code comment was added in
+`Core/Strategy.mqh`.
+
+### 10.2 I3 窶・in-position CSV rows + Manage() 3R logging (logging only)
+While a position with this EA's magic is open, the M5 chain is skipped (entries
+stay suspended; management still runs via `Manage` every tick), but the EA now
+emits one per-bar `Lifecycle/InPosition` CSV row per evaluated new closed M5 bar,
+and `PositionManagerBroker.Manage()` now emits `Order/MANAGE_SL`,
+`MANAGE_SL_FAILED`, `MANAGE_SL_SKIPPED`, `MANAGE_PARTIAL`, and
+`MANAGE_PARTIAL_FAILED` rows for 3R SL moves, partial closes, and their failures.
+No trading behavior changed. The test-driven `TestGateLogCompleteness` CSV
+assertions are unaffected (it does not run the EA's OnTick or the broker Manage).
+
+### 10.3 M6 窶・broker HistorySelect-failure boundary (in-tester/demo)
+The broker `TradesTodayEx` fail-closed branch (HistorySelect failure -> block, not
+zero trades) is the in-tester/demo boundary; the pure `INT_MAX` sentinel is
+unit-tested by `TestDailyCounter`. In-tester check: force a history-read failure
+and confirm the EA blocks new entries (does not trade as zero-trades).
+
+### 10.4 M7 窶・PullbackValid is a T3 API/test artifact (no production caller)
+`POIEngine.PullbackValid` has no production caller in v1. The production M15
+invalidation is the engine's close-based `M15StageDead` (design 5.2: an M15 CLOSE
+beyond the defining swing kills the M15 stage). PullbackValid is wick-based (any
+low below the swing) and must NOT be wired into the engine. Documented in the
+`POIEngine.mqh` header; do not wire it.
+
+### 10.5 M8 窶・SendEntry requote/price-changed retry (in-tester/demo)
+The broker `SendEntry` retry on `TRADE_RETCODE_REQUOTE`/`PRICE_CHANGED` re-sends at
+the fresh price without re-running the deviation/size check (broker-touching,
+accepted risk boundary). In-tester note: in a fast market a retry should not
+silently send larger-than-intended risk; re-check deviation / re-size if strict
+compliance is later required.
+
+### 10.6 Hygiene and test count
+- `_build_*.log` is gitignored; build logs are kept as sync evidence, not committed.
+- The pre-existing uncommitted plan edit reconciling the T7 risk input to
+  ">0..100" (risk=0 rejected per T8 step 1) is included in the fix-wave commit,
+  together with the M2 near-side plan edit.
+- Test count is now **32** (29 prior + I2 `TestBiasBlockResetsSetup` + I4
+  `TestSellEntryChain` + M5 `TestDiagnosticsFailClosedHeaderless`). The human must
+  re-run the deployed TestRunner for 32/32; the 29 prior must stay green. The new
+  tests are written to compile 0/0 and are runtime-human-gated (no headless
+  MQL5 runtime here).
+
+### 10.7 Build/sync evidence (final-review fix wave)
+```
+Build (MetaEditor64, 0 errors / 0 warnings):
+  Tests/TestRunner.mq5 : 0 errors, 0 warnings, 10189 ms (Tests/_build_t9_final.log)
+  MTFICT.mq5           : 0 errors, 0 warnings,  4330 ms (_build_t9_ea_final.log)
+
+SHA-256 (repo == terminal, all verified OK):
+  Core/Strategy.mqh               DD56C70F2E431CFAB701373FE395596C450B0287843D46A04C23E030BC16E82E
+  Core/PositionManagerBroker.mqh  3B17536655757E8CB54AD973A6DF3B442810C8131DE1836F2DF7976B81BCFB0B
+  Core/POIEngine.mqh              605CB337B71472AF939443886D8B2DBD1C42CD3189B45C5CBE12B9EBF81E1D77
+  MTFICT.mq5                      CBA19AA5F473759C8CB06530455C632189B4A58F2162DD9B2756C5EB3B5245C4
+  MTFICT.ex5                      53C214B8E76DD552A48FF207176492B243155CB26732EEC41DE853BDB492B22A
+  Tests/TestRunner.mq5            0E37BE23D2069224619244B47BF521A1B8D10D4F18B030C221160420B9FD687D
+  Tests/TestRunner.ex5            CBD4BF7E135C05F18F9076469280D4C1AA37A75A75E6225BF6153FDF803176EF
+```
+All seven deployed files were copied to the terminal `Experts/MTFICT` folder and
+SHA-256 repo==terminal verified. The `.ex5` binaries are gitignored; the hashes and
+the retained build logs are the sync evidence. The fixed build still requires the
+HUMAN suite re-run (32/32 expected), the MTFICT full-stack run, and the
+backtest/spread/paper execution (none of which the implementer can run here).

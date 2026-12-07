@@ -7,7 +7,7 @@
 //   * Order block (OB): for a bullish FVG, the last opposite (down) candle immediately before
 //     the impulse that created it; zone = that candle's [low, high].
 //   * POIs are stored unmitigated; `mitigated` is set when a later candle's BODY closes
-//     through the far side of the zone (bullish: close > top; bearish: close < bottom).
+//     through the NEAR side of the zone (bullish: close < bottom; bearish: close > top).
 //
 // Pure functions over Bar[] (oldest->newest). No broker, no state, no terminal calls.
 //
@@ -33,7 +33,7 @@ struct POI
    double        top;         // zone upper edge
    double        bottom;      // zone lower edge
    int           bornBar;     // index into the source Bar[] where the POI formed
-   bool          mitigated;   // a later body closed through the far side
+   bool          mitigated;   // a later body closed through the NEAR side
 };
 
 // ---------------------------------------------------------------------------
@@ -168,6 +168,12 @@ void DetectPOIs(const Bar &bars[], POI &out[])
 
 // ---------------------------------------------------------------------------
 // PullbackValid
+//
+// T3 API/test artifact: there is NO production caller in v1. The M15-side
+// invalidation used by the M5 execution engine is the close-based M15StageDead
+// (design 5.2: an M15 CLOSE beyond the defining swing kills the M15 stage).
+// Do NOT wire PullbackValid into the engine — it is wick-based (any low below the
+// swing), not close-based, and would change production behavior.
 //
 // True if no closed candle at index >= fromBar has low < bars[swingIdx].l
 // (the swing low that defined the pullback). Strict: a candle exactly AT the

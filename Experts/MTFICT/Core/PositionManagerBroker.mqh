@@ -22,6 +22,7 @@
 
 #include "PositionManager.mqh"
 #include "RiskManager.mqh"
+#include "Diagnostics.mqh"   // I3: management action/failure rows in the gate CSV
 
 // ---- configuration (set by PositionManagerInit; inputs live in the EA) ----
 ulong  g_pm_magic         = 0;
@@ -443,19 +444,23 @@ void Manage()
          {
             if (PM_SetSLTP((long)ticket, newSL, tp))
             {
-               Print("Manage: ticket=", ticket, " SL ", DoubleToString(mp.currentSL, g_pm_digits),
-                     " -> ", DoubleToString(newSL, g_pm_digits), " (", plan.reason, ")");
+               LogOrder("MANAGE_SL", StringFormat("ticket=%s SL %s -> %s (%s)",
+                  IntegerToString((long)ticket),
+                  DoubleToString(mp.currentSL, g_pm_digits),
+                  DoubleToString(newSL, g_pm_digits), plan.reason));
             }
             else
-               Print("Manage: SLTP FAILED ticket=", ticket, " newSL=",
-                     DoubleToString(newSL, g_pm_digits), " err=", GetLastError(),
-                     " (", plan.reason, ")");
+               LogOrder("MANAGE_SL_FAILED", StringFormat("ticket=%s newSL=%s err=%d (%s)",
+                  IntegerToString((long)ticket),
+                  DoubleToString(newSL, g_pm_digits), GetLastError(), plan.reason));
          }
          else
-            Print("Manage: skip SL (rounding/side) ticket=", ticket,
-                  " newSL=", DoubleToString(newSL, g_pm_digits),
-                  " currentSL=", DoubleToString(mp.currentSL, g_pm_digits),
-                  " ref=", DoubleToString(ref, g_pm_digits));
+            LogOrder("MANAGE_SL_SKIPPED", StringFormat(
+               "ticket=%s newSL=%s currentSL=%s ref=%s (rounding/side)",
+               IntegerToString((long)ticket),
+               DoubleToString(newSL, g_pm_digits),
+               DoubleToString(mp.currentSL, g_pm_digits),
+               DoubleToString(ref, g_pm_digits)));
       }
 
       // 2) Partial close (close half of the volume at 2R).
@@ -478,13 +483,15 @@ void Manage()
          if (OrderSend(preq, pres) && (pres.retcode == TRADE_RETCODE_DONE || pres.retcode == TRADE_RETCODE_DONE_PARTIAL))
          {
             g_pm_partial[idx] = true;
-            Print("Manage: ticket=", ticket, " closed partial ", DoubleToString(plan.closeVolume, 2),
-                  " (", plan.reason, ")");
+            LogOrder("MANAGE_PARTIAL", StringFormat("ticket=%s closed partial %s (%s)",
+               IntegerToString((long)ticket),
+               DoubleToString(plan.closeVolume, 2), plan.reason));
          }
          else
-            Print("Manage: partial close FAILED ticket=", ticket, " vol=",
-                  DoubleToString(plan.closeVolume, 2), " retcode=", pres.retcode,
-                  " (", pres.comment, ") (", plan.reason, ")");
+            LogOrder("MANAGE_PARTIAL_FAILED", StringFormat("ticket=%s vol=%s retcode=%d (%s) (%s)",
+               IntegerToString((long)ticket),
+               DoubleToString(plan.closeVolume, 2), (int)pres.retcode,
+               pres.comment, plan.reason));
       }
    }
 }

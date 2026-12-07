@@ -32,9 +32,7 @@ struct StrategyResult
    ENUM_DIR  dir;           // entry direction (DIR_NONE when no entry)
    Decision  decision;      // the setup's lastDecision (valid only when entry)
    string    shortCircuit;  // non-empty when no entry: why not
-   bool      biasBlocked;   // the H4/H1 gate blocked this bar
-   bool      noPoi;         // no active M15 POI (caller passed none)
-   int       nNew;          // gate records appended to `log` this bar
+   bool      biasBlocked;   // the H4/H1 gate blocked this bar (and reset an active Setup)
 };
 
 struct StrategyEngine
@@ -64,8 +62,6 @@ void StrategyStep(StrategyEngine &e,
    res.decision      = e.setup.lastDecision;
    res.shortCircuit  = "";
    res.biasBlocked   = false;
-   res.noPoi         = false;
-   res.nNew          = 0;
 
    const int n = ArraySize(m5);
    if (n <= 0)
@@ -73,6 +69,10 @@ void StrategyStep(StrategyEngine &e,
    const datetime barTime = m5[n - 1].t;
 
    // --- 1. H4/H1 bias gate. ---
+   // I1 (known limitation, documented in VALIDATION.md): this is an H4-vs-H1-only
+   // gate per the reviewed T2 interface. It does NOT require the agreed direction
+   // to match the active M15 POI/M5 direction, so a counter-trend M15/M5 setup can
+   // pass. No POI-direction filter is added (strategy-semantics change beyond T2).
    Swing sw4[];
    Swing sw1[];
    FindSwings(h4, pivotBars, sw4);
@@ -84,10 +84,18 @@ void StrategyStep(StrategyEngine &e,
    string why     = "";
    if (!BiasAgrees(b4, b1, allowed, why))
    {
+      // I2: a bias block must not leave a live Setup frozen. Otherwise a stale
+      // FVG/retest (or a pre-confirm breakdown/mitigation state) could be
+      // continued once the bias agrees, without a fresh pullback. Reset an ACTIVE
+      // (non-Idle, non-spent) setup to Idle; the next agreeable bar starts a new
+      // pullback on the same POI. Spent setups are left to the caller's spent/
+      // re-target transition. (M1: noPoi/nNew removed; biasBlocked is the hook.)
+      if (e.setup.state != SS_IDLE && !e.setup.spent)
+         InitSetup(e.setup);
+
       GateLogAdd(log, "Lifecycle", "Bias", 0.0, 0.0, false, why, "M5", barTime);
       res.biasBlocked  = true;
       res.shortCircuit = why;   // non-empty: why this bar did not trade
-      res.nNew         = 1;
       return;
    }
 
@@ -124,5 +132,4 @@ void StrategyStep(StrategyEngine &e,
             lastFail = log.recs[i].detail;
       res.shortCircuit = (StringLen(lastFail) > 0) ? lastFail : "no entry trigger this bar";
    }
-   res.nNew = postIdx - preIdx;
 }
