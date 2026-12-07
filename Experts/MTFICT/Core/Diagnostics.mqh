@@ -78,7 +78,7 @@ bool DiagnosticsInit(const string fileName = DIAG_DEFAULT_FILE)
    g_diag_rows   = 0;
    g_diag_inited = true;
 
-   int h = FileOpen(g_diag_file, FILE_READ | FILE_WRITE | FILE_TXT, ',');
+   int h = FileOpen(g_diag_file, FILE_READ | FILE_WRITE);
    if (h == INVALID_HANDLE)
    {
       Print("DiagnosticsInit: cannot open ", g_diag_file, " err=", GetLastError());
@@ -89,8 +89,11 @@ bool DiagnosticsInit(const string fileName = DIAG_DEFAULT_FILE)
    ulong size = FileSize(h);
    if (size == 0)
    {
+      // Fresh file: write the header exactly once. FileWriteString writes the
+      // string verbatim (no auto CRLF), so the explicit "\r\n" is the single
+      // record terminator.
       FileSeek(h, 0, SEEK_SET);
-      bool ok = (FileWrite(h, DIAG_HEADER + "\r\n") > 0);
+      bool ok = (FileWriteString(h, DIAG_HEADER + "\r\n") > 0);
       FileFlush(h);
       FileClose(h);
       if (!ok)
@@ -99,11 +102,38 @@ bool DiagnosticsInit(const string fileName = DIAG_DEFAULT_FILE)
          g_diag_inited = false;
          return false;
       }
+      return true;
    }
-   else
-      FileClose(h);
 
+   // Non-empty: verify the first line is the header. Never silently append to a
+   // headerless file (a leftover/collision temp file would otherwise produce
+   // headerless rows) — fail closed so the caller/test sees the problem.
+   FileClose(h);
+   int rh = FileOpen(g_diag_file, FILE_READ | FILE_TXT);
+   if (rh == INVALID_HANDLE)
+   {
+      Print("DiagnosticsInit: cannot re-open ", g_diag_file,
+            " to verify header err=", GetLastError());
+      g_diag_inited = false;
+      return false;
+   }
+   string firstLine = FileReadString(rh);
+   FileClose(rh);
+
+   if (StringFind(firstLine, DIAG_HEADER) != 0)
+   {
+      Print("DiagnosticsInit: ", g_diag_file,
+            " is not empty and does not start with the CSV header; refusing to append "
+            "(fail closed). First line: ", firstLine);
+      g_diag_inited = false;
+      return false;
+   }
    return true;
+}
+
+string DiagnosticsHeader()
+{
+   return DIAG_HEADER;
 }
 
 string DiagnosticsPath()
@@ -136,7 +166,7 @@ bool AppendGateRow(const GateRecord &r)
                 (r.passed ? "1" : "0") + "," +
                 CsvEscape(r.detail);
 
-   int h = FileOpen(g_diag_file, FILE_READ | FILE_WRITE | FILE_TXT, ',');
+   int h = FileOpen(g_diag_file, FILE_READ | FILE_WRITE);
    if (h == INVALID_HANDLE)
    {
       Print("Diagnostics: cannot open ", g_diag_file, " for append err=", GetLastError());
@@ -144,7 +174,9 @@ bool AppendGateRow(const GateRecord &r)
    }
 
    FileSeek(h, 0, SEEK_END);
-   bool ok = (FileWrite(h, row + "\r\n") > 0);
+   // FileWriteString writes the row verbatim; the explicit "\r\n" is the only
+   // record terminator (no text-mode auto-newline, no doubled CRLF).
+   bool ok = (FileWriteString(h, row + "\r\n") > 0);
    if (ok)
       FileFlush(h);
    FileClose(h);

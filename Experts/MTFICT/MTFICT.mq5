@@ -132,6 +132,20 @@ bool SeedHistory(CMTFData &src, Bar &bars[], datetime &last, int want)
    return false;
 }
 
+// Fetch a closed-bar snapshot, falling back through smaller counts so a
+// short-history chart/tester still yields a usable H4/H1 bias. GetClosed leaves
+// the output untouched when it cannot fill `count`, so the fallback is safe.
+bool GetSnapshot(CMTFData &src, Bar &out[], int wanted)
+{
+   if (src.GetClosed(out, wanted))
+      return true;
+   if (src.GetClosed(out, MathMax(20, wanted / 2)))
+      return true;
+   if (src.GetClosed(out, 20))
+      return true;
+   return false;
+}
+
 // ---------------------------------------------------------------------------
 // Snapshots for the risk layer (pure inputs; the EA supplies live values).
 // ---------------------------------------------------------------------------
@@ -424,13 +438,25 @@ void OnTick()
    while (g_m15Seeded && AppendTF(g_m15src, g_m15, g_m15Last))
       {}
 
-   // The M5 chain runs once per NEW closed M5 bar only.
+   // The M5 chain runs once per NEW closed M5 bar only. A bar is "pending" until
+   // the H4/H1 snapshots are available; g_lastEvaluatedM5 is advanced only on
+   // success, so a short-history tick retries the SAME bar instead of dropping it.
    if (!g_m5Seeded)
       return;
-   if (!AppendTF(g_m5src, g_m5, g_m5Last))
-      return;
-   if (g_m5Last == g_lastEvaluatedM5)
-      return;
+
+   bool appended = AppendTF(g_m5src, g_m5, g_m5Last);
+   if (!appended && g_m5Last == g_lastEvaluatedM5)
+      return;   // no new bar and the last one was already processed
+
+   Bar h4[];
+   Bar h1[];
+   if (!GetSnapshot(g_h4src, h4, 100) || !GetSnapshot(g_h1src, h1, 100))
+   {
+      if (appended)
+         LogLifecycle("DATA", "waiting for enough closed H4/H1 bars; will retry this M5 bar "
+                      + TimeToString(g_m5Last, TIME_DATE | TIME_MINUTES));
+      return;   // do NOT consume g_lastEvaluatedM5; retry next tick
+   }
    g_lastEvaluatedM5 = g_m5Last;
 
    bool inPosition = HasOwnPosition();
@@ -443,14 +469,6 @@ void OnTick()
    }
    if (inPosition)
       return;
-
-   Bar h4[];
-   Bar h1[];
-   if (!g_h4src.GetClosed(h4, 100) || !g_h1src.GetClosed(h1, 100))
-   {
-      LogLifecycle("DATA", "insufficient closed H4/H1 bars for the bias gate; skipping this bar");
-      return;
-   }
 
    // A spent POI is dead: block it and re-target a different unmitigated POI.
    if (g_engine.setup.spent)

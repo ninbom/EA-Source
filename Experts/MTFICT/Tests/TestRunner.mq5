@@ -2725,26 +2725,92 @@ void LogDiagRow(const string stage, const string gate, double value, double thre
 // Counts non-empty lines (the header + one row per appended gate record). The
 // trailing CRLF may produce an empty final element depending on the build, so
 // blank lines are skipped; the header is the first non-empty line.
-int CountCsvLines(const string path, string &firstLine)
+// Exact CSV structure probe. Returns the total line count (including blank
+// lines), the first non-empty line, the blank-line count, and the line indices
+// of those blanks (via the caller's array). Used to prove the file is exactly
+// header + one row per LogGate call with no blank lines: a doubled CRLF yields
+// blanks between records (rejected); a single trailing empty element is
+// tolerated as the CRLF terminator artifact.
+int CountCsvExact(const string path, string &firstLine, int &totalLines,
+                  int &blankLines, int &blankIdx[], const int maxBlank)
 {
-   firstLine = "";
+   firstLine  = "";
+   totalLines = 0;
+   blankLines = 0;
+
    int h = FileOpen(path, FILE_READ | FILE_TXT);
    if (h == INVALID_HANDLE)
       return -1;
 
-   int n = 0;
    while (!FileIsEnding(h))
    {
       string line = FileReadString(h);
-      if (StringLen(line) > 0)
+      const int ln = StringLen(line);
+      // Tolerate a trailing CR so a CRLF artifact is not counted as content
+      // (and a blank CRLF line is counted as blank).
+      if (ln > 0 && StringSubstr(line, ln - 1, 1) == "\r")
+         line = StringSubstr(line, 0, ln - 1);
+
+      totalLines++;
+      if (StringLen(line) == 0)
       {
-         if (n == 0)
-            firstLine = line;
-         n++;
+         if (blankLines < maxBlank)
+            blankIdx[blankLines] = totalLines;
+         blankLines++;
+      }
+      else if (StringLen(firstLine) == 0)
+      {
+         firstLine = line;
       }
    }
    FileClose(h);
-   return n;
+   return totalLines;
+}
+
+// Assert the exact structure: first line == DiagnosticsHeader(), non-empty
+// lines == 1 header + expectedRows, and any blank line is the final one (CRLF
+// terminator artifact only). Returns false with `detail` on failure.
+bool AssertCsvStructure(const string path, const int expectedRows, string &detail)
+{
+   string   first     = "";
+   int      total     = 0;
+   int      blanks    = 0;
+   int      blankIdx[512];
+   const int maxBlank = 512;
+
+   CountCsvExact(path, first, total, blanks, blankIdx, maxBlank);
+   if (total < 0)
+   {
+      detail = "cannot read CSV " + path;
+      return false;
+   }
+
+   const int nonEmpty = total - blanks;
+   if (first != DiagnosticsHeader())
+   {
+      detail = "first line is not the CSV header (got: " + first + ")";
+      return false;
+   }
+   if (nonEmpty != 1 + expectedRows)
+   {
+      detail = "expected " + IntegerToString(1 + expectedRows)
+             + " non-empty lines (header + " + IntegerToString(expectedRows)
+             + " rows), got " + IntegerToString(nonEmpty)
+             + " (total " + IntegerToString(total) + ", blanks " + IntegerToString(blanks) + ")";
+      return false;
+   }
+   for (int i = 0; i < blanks; i++)
+   {
+      if (blankIdx[i] != total)
+      {
+         detail = "blank CSV line at index " + IntegerToString(blankIdx[i])
+                + " (total " + IntegerToString(total) + ") — doubled CRLF or missing terminator";
+         return false;
+      }
+   }
+
+   detail = "";
+   return true;
 }
 
 bool TimeIn(const datetime &arr[], int n, datetime t)
@@ -2852,6 +2918,7 @@ void TestGateLogCompleteness()
    // Sub-case A: bullish bias, full chain, exactly one entry at bar 17.
    // -------------------------------------------------------------------------
    string fileA = TestCsvName("A");
+   FileDelete(fileA);   // guarantee a fresh file (no leftover headerless/rows)
    if (!DiagnosticsInit(fileA))
    {
       Fail("cannot initialize diagnostics CSV " + fileA);
@@ -2999,7 +3066,10 @@ void TestGateLogCompleteness()
    ap.balance      = 10000.0;
    ap.equity       = 10000.0;
    ap.marginFree   = 1000000.0;
-   ap.marginPerLot = 0.0;     // the pure core does not decide margin here
+   // Non-zero so CalcLot's margin check (lot*marginPerLot <= marginFree) is
+   // actually exercised; far below the free margin so it is not the deciding
+   // check in this vector.
+   ap.marginPerLot = 100.0;
 
    double lot = 0.0;
    ENUM_RISK_RESULT why = RR_OK;
@@ -3041,20 +3111,10 @@ void TestGateLogCompleteness()
       return;
    }
 
-   int linesA = 0;
-   string firstA = "";
-   linesA = CountCsvLines(DiagnosticsPath(), firstA);
-   if (linesA != 1 + expectedA)
+   string failA = "";
+   if (!AssertCsvStructure(DiagnosticsPath(), expectedA, failA))
    {
-      Fail("CSV A: expected " + IntegerToString(1 + expectedA)
-           + " non-empty lines (header + " + IntegerToString(expectedA)
-           + " rows), got " + IntegerToString(linesA));
-      EndTest();
-      return;
-   }
-   if (StringFind(firstA, "short_circuit_reason") < 0)
-   {
-      Fail("CSV A: header does not contain short_circuit_reason: " + firstA);
+      Fail("CSV A: " + failA);
       EndTest();
       return;
    }
@@ -3064,6 +3124,7 @@ void TestGateLogCompleteness()
    // bar; no entry, but a non-empty reason and a full log on every bar.
    // -------------------------------------------------------------------------
    string fileB = TestCsvName("B");
+   FileDelete(fileB);   // guarantee a fresh file (no leftover headerless/rows)
    if (!DiagnosticsInit(fileB))
    {
       Fail("cannot initialize diagnostics CSV " + fileB);
@@ -3100,10 +3161,15 @@ void TestGateLogCompleteness()
          EndTest();
          return;
       }
-      if (StringLen(srB.shortCircuit) == 0)
+      // The short-circuit must actually NAME the H4/H1 conflict, not merely be non-empty.
+      bool namesConflict = (StringFind(srB.shortCircuit, "conflict") >= 0)
+                        || ((StringFind(srB.shortCircuit, "BUY") >= 0)
+                            && (StringFind(srB.shortCircuit, "SELL") >= 0));
+      if (!namesConflict)
       {
          Fail("conflict bar " + IntegerToString(k)
-              + ": no non-empty short-circuit reason (BiasAgrees must block with a why)");
+              + ": shortCircuit does not name the H4/H1 conflict: '"
+              + srB.shortCircuit + "'");
          EndTest();
          return;
       }
@@ -3124,20 +3190,10 @@ void TestGateLogCompleteness()
       return;
    }
 
-   int linesB = 0;
-   string firstB = "";
-   linesB = CountCsvLines(DiagnosticsPath(), firstB);
-   if (linesB != 1 + expectedB)
+   string failB = "";
+   if (!AssertCsvStructure(DiagnosticsPath(), expectedB, failB))
    {
-      Fail("CSV B: expected " + IntegerToString(1 + expectedB)
-           + " non-empty lines (header + " + IntegerToString(expectedB)
-           + " rows), got " + IntegerToString(linesB));
-      EndTest();
-      return;
-   }
-   if (StringFind(firstB, "short_circuit_reason") < 0)
-   {
-      Fail("CSV B: header does not contain short_circuit_reason: " + firstB);
+      Fail("CSV B: " + failB);
       EndTest();
       return;
    }
