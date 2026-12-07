@@ -628,14 +628,51 @@ bool RunAll()
 
    for (int i = 0; i < g_n; i++)
       if (!g_tests[i].pass)
-         PrintFormat("  FAILED: %s ??%s", g_tests[i].name, g_tests[i].detail);
+         PrintFormat("  FAILED: %s - %s", g_tests[i].name, g_tests[i].detail);
 
    return (passed == g_n);
+}
+
+// ---------------------------------------------------------------------------
+// WriteResultsFile: emit a plain-text report to MQL5\Files so the result can be
+// read back without the log/UI. One row per test, tab-separated:
+//     RESULT  <PASSED|FAILED>  <passed>/<total>
+//     <PASS|FAIL>  <test name>[  <detail>]
+// Best effort: if the handle cannot be opened the suite result still stands in
+// the Experts log.
+// ---------------------------------------------------------------------------
+void WriteResultsFile(bool allPassed, int passed, int total)
+{
+   string name = "TestRunner_results.txt";
+   int h = FileOpen(name, FILE_WRITE | FILE_TXT | FILE_ANSI);
+   if (h == INVALID_HANDLE)
+   {
+      Print("WriteResultsFile: cannot open ", name, " err=", GetLastError());
+      return;
+   }
+
+   FileWrite(h, "RESULT\t" + (allPassed ? "PASSED" : "FAILED") + "\t" + IntegerToString(passed) + "/" + IntegerToString(total));
+   for (int i = 0; i < g_n; i++)
+   {
+      string line = (g_tests[i].pass ? "PASS" : "FAIL") + "\t" + g_tests[i].name;
+      if (StringLen(g_tests[i].detail) > 0)
+         line += "\t" + g_tests[i].detail;
+      FileWrite(h, line + "\r\n");
+   }
+   FileClose(h);
+   PrintFormat("WriteResultsFile: wrote %s (%d/%d %s)", name, passed, total,
+               allPassed ? "PASSED" : "FAILED");
 }
 
 void OnStart()
 {
    bool ok = RunAll();
+
+   int passed = 0;
+   for (int i = 0; i < g_n; i++)
+      if (g_tests[i].pass) passed++;
+
+   WriteResultsFile(ok, passed, g_n);
    Print(ok ? "SUITE PASSED" : "SUITE FAILED");
 }
 
