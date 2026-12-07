@@ -148,6 +148,33 @@ submitted to an agent (via the terminal tester GUI, or the tester API), then
 results land in <data>/Tester/logs or MQL5\Files.
 
 
+## Task 3: M15 POI detection and pullback validity — IMPLEMENTED, compiles clean (runtime run pending)
+
+Core/POIEngine.mqh (new): DetectPOIs + PullbackValid.
+- Bullish FVG: c.low > a.high over 3 consecutive candles (a=bars[i-2], c=bars[i]);
+  zone=[a.high, c.low]. Bearish mirror (c.high < a.low; zone=[c.high, a.low]).
+- Order block: most recent opposite candle before each FVG impulse; zone = that candle's range.
+- kind=POI_FVG / POI_ORDER; mitigated when a later body closes through the far side.
+- PullbackValid(bars, swingIdx, fromBar): false only if a candle >= fromBar has
+  low < bars[swingIdx].l (strict; == the low is NOT a violation).
+MQL5 gotchas fixed by compiling: no local const-ref to array element (error 229) -> copy
+by value; local array decl is `type name[]` (not `type[] name`).
+
+Tests added (RED first: suite would not compile without POIEngine.mqh):
+- TestPOIFVG: asserts exactly 1 bullish FVG, zone == [199.0, 199.8].
+- TestPullbackInvalidation: all-later-lows == swingLow -> valid; one below -> invalid.
+Both are logically verified against the implementation; runtime confirmation = run the
+suite (expect 9/9).
+
+Rulings / deviations from plan prose:
+- DetectPOIs emits both FVGs AND order blocks (the plan's interface named DetectPOIs for
+  FVGs but the prose also defines OBs); `kind` distinguishes them. Caller filters by kind.
+- POI struct extended with `kind` (plan had only bullish/top/bottom/bornBar/mitigated);
+  additive, no break to prior fields.
+- PullbackValid signature is the plan's 3-arg form (swing low read from bars[swingIdx].l).
+
+Commits: 48c3453. Compile: 0 errors / 0 warnings. Runtime: pending (run -> expect 9/9).
+
 ## Task 2: Swings, HH/HL, bias gate — COMPLETE
 
 - Red test committed first (TestSwings, TestBiasHHHL, TestBiasAgrees in TestRunner.mq5).
