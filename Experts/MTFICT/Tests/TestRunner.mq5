@@ -15,6 +15,8 @@
 #include "..\Core\M5ExecutionEngine.mqh"
 #include "..\Core\RiskManager.mqh"
 #include "..\Core\PositionManager.mqh"   // pure Task 6 helpers only (no broker file here)
+#include "..\Core\Diagnostics.mqh"       // Task 7 CSV/Experts-log gate + lifecycle records
+#include "..\Core\Strategy.mqh"          // Task 7 thin orchestration over the real layers
 
 // ---------------------------------------------------------------------------
 // Test harness
@@ -2677,6 +2679,478 @@ void Test3RPlan()
 }
 
 // ---------------------------------------------------------------------------
+// Task 7 — Diagnostics / gate-log completeness.
+//
+// Drives the thin Strategy (bias gate -> M15 POI selection -> the REAL
+// M5ExecutionEngine::Evaluate with a persistent Setup) over injected H4/H1/M15/M5
+// arrays and logs every per-bar GateRecord through the real Diagnostics CSV/log
+// path. No broker is involved: the entry risk path uses the pure CalcLot with
+// injected SymProps/AcctProps and a stubbed send (the broker-touching SendEntry
+// stays out of unit scope, per the plan's accepted risk boundary).
+//
+// Assertions:
+//   (a) every evaluated bar has >=1 gate record stamped with that bar's time, and
+//       every no-entry bar has a non-empty short-circuit reason (an explicit
+//       Lifecycle/NoEntry record is synthesized when the engine emits none);
+//   (b) the CSV gets a header, rows == LogGate calls, and the distinct bar times
+//       == the number of bars evaluated;
+//   (c) the pure CalcLot path with injected snapshots logs RR_OK at the trigger and
+//       RR_BEYOND_DEVIATION when the fill is beyond the deviation (no broker).
+// ---------------------------------------------------------------------------
+
+int g_diagTestSeq = 0;
+
+string TestCsvName(const string tag)
+{
+   g_diagTestSeq++;
+   return "MTFICT_gate_test_" + IntegerToString(GetTickCount()) + "_"
+        + IntegerToString(g_diagTestSeq) + "_" + tag + ".csv";
+}
+
+void LogDiagRow(const string stage, const string gate, double value, double threshold,
+                bool passed, const string detail, const string timeframe, datetime time)
+{
+   GateRecord r;
+   r.stage     = stage;
+   r.gate      = gate;
+   r.value     = value;
+   r.threshold = threshold;
+   r.passed    = passed;
+   r.detail    = detail;
+   r.timeframe = timeframe;
+   r.time      = time;
+   LogGate(r);
+}
+
+// Counts non-empty lines (the header + one row per appended gate record). The
+// trailing CRLF may produce an empty final element depending on the build, so
+// blank lines are skipped; the header is the first non-empty line.
+int CountCsvLines(const string path, string &firstLine)
+{
+   firstLine = "";
+   int h = FileOpen(path, FILE_READ | FILE_TXT);
+   if (h == INVALID_HANDLE)
+      return -1;
+
+   int n = 0;
+   while (!FileIsEnding(h))
+   {
+      string line = FileReadString(h);
+      if (StringLen(line) > 0)
+      {
+         if (n == 0)
+            firstLine = line;
+         n++;
+      }
+   }
+   FileClose(h);
+   return n;
+}
+
+bool TimeIn(const datetime &arr[], int n, datetime t)
+{
+   for (int i = 0; i < n; i++)
+      if (arr[i] == t)
+         return true;
+   return false;
+}
+
+// 12-bar H4/H1 series with a bullish HL+HH bias at pivotBars=2:
+//   swing lows 95@2, 97@6; swing highs 110@4, 115@8  -> latest low 97 > 95 (HL),
+//   latest high 115 > 110 (HH) => BUY.
+void BuildBullBiasBars(Bar &out[])
+{
+   ArrayResize(out, 12);
+   SetBar(out[0],  100, 100, 100, 100);
+   SetBar(out[1],  100, 100, 100, 100);
+   SetBar(out[2],   97,  99,  95,  97);   // low 95
+   SetBar(out[3],  100, 100, 100, 100);
+   SetBar(out[4],  105, 110, 101, 105);   // high 110
+   SetBar(out[5],  100, 100, 100, 100);
+   SetBar(out[6],   98,  99,  97,  98);   // low 97
+   SetBar(out[7],  100, 100, 100, 100);
+   SetBar(out[8],  110, 115, 101, 110);   // high 115
+   SetBar(out[9],  100, 100, 100, 100);
+   SetBar(out[10], 100, 100, 100, 100);
+   SetBar(out[11],100, 100, 100, 100);
+   StampBars(out, 12, D'2026.01.01 00:00', 3600);
+}
+
+// Mirror image: lower highs 120@2, 115@6; lower lows 105@4, 100@8 -> SELL.
+void BuildBearBiasBars(Bar &out[])
+{
+   ArrayResize(out, 12);
+   SetBar(out[0],  100, 100, 100, 100);
+   SetBar(out[1],  110, 112, 108, 110);
+   SetBar(out[2],  110, 120, 112, 118);   // high 120
+   SetBar(out[3],  115, 116, 113, 114);
+   SetBar(out[4],  114, 115, 105, 106);   // low 105
+   SetBar(out[5],  110, 112, 108, 110);
+   SetBar(out[6],  110, 115, 112, 114);   // high 115
+   SetBar(out[7],  113, 114, 112, 113);
+   SetBar(out[8],  104, 105, 100, 101);   // low 100
+   SetBar(out[9],  105, 107, 103, 105);
+   SetBar(out[10],105, 107, 103, 105);
+   SetBar(out[11],105, 107, 103, 105);
+   StampBars(out, 12, D'2026.01.01 00:00', 3600);
+}
+
+// Three M15 bars with exactly one bullish FVG, zone [100,101], bornBar 2.
+// Bar 0 is bullish (c>o) so DetectPOIs emits the FVG but no OB for it.
+void BuildTestM15(Bar &out[])
+{
+   ArrayResize(out, 3);
+   SetBar(out[0], 99.0, 100.0, 98.0, 99.5);
+   SetBar(out[1], 100.0, 102.0, 99.0, 101.0);
+   SetBar(out[2], 101.0, 103.0, 101.0, 102.0);   // 101 > bar0.high 100 -> [100,101]
+   StampBars(out, 3, D'2026.01.05 00:00', 900);
+}
+
+bool SelectTestPoi(const Bar &m15[], POI &out)
+{
+   POI pois[];
+   DetectPOIs(m15, pois);
+   for (int i = ArraySize(pois) - 1; i >= 0; i--)
+      if (!pois[i].mitigated)
+      {
+         out = pois[i];
+         return true;
+      }
+   return false;
+}
+
+void TestGateLogCompleteness()
+{
+   BeginTest("TestGateLogCompleteness");
+
+   Config cfg = TestCfg(100);           // sweepWindow 100, buffer 0.25, atrPeriod 5
+   StrategyEngine eng;
+   StrategyInit(eng, cfg);
+
+   Bar full[];    BuildFullChain(full);      // 18 bars; entry at bar 17
+   Bar h4bull[];  BuildBullBiasBars(h4bull);
+   Bar h1bull[];  BuildBullBiasBars(h1bull);
+   Bar h1bear[];  BuildBearBiasBars(h1bear);
+   Bar m15[];     BuildTestM15(m15);
+
+   POI poi;
+   if (!SelectTestPoi(m15, poi))
+   {
+      Fail("fixture: no M15 POI to trade");
+      EndTest();
+      return;
+   }
+
+   if (ArraySize(full) != 18)
+   {
+      Fail("fixture: expected the 18-bar full chain, got " + IntegerToString(ArraySize(full)));
+      EndTest();
+      return;
+   }
+
+   // -------------------------------------------------------------------------
+   // Sub-case A: bullish bias, full chain, exactly one entry at bar 17.
+   // -------------------------------------------------------------------------
+   string fileA = TestCsvName("A");
+   if (!DiagnosticsInit(fileA))
+   {
+      Fail("cannot initialize diagnostics CSV " + fileA);
+      EndTest();
+      return;
+   }
+
+   int expectedA = 0;
+   int distinctTimes = 0;
+   int entryGatesA = 0;
+   datetime seenTimes[64];
+   int entryBar = -1;
+   Decision last;
+   last.dir           = DIR_NONE;
+   last.valid         = false;
+   last.pullbackLow   = 0.0;
+   last.swingLevel    = 0.0;
+   last.slPrice       = 0.0;
+   last.barIndex      = -1;
+   last.barTime       = 0;
+   last.triggerPrice  = 0.0;
+
+   GateLog   barLog;
+   StrategyResult sr;
+
+   for (int k = 0; k < ArraySize(full); k++)
+   {
+      Bar prefix[];
+      ArrayResize(prefix, k + 1);
+      for (int j = 0; j <= k; j++)
+         prefix[j] = full[j];
+
+      ArrayResize(barLog.recs, 0);
+      StrategyStep(eng, prefix, m15, h4bull, h1bull, poi, cfg, 2, barLog, sr);
+
+      if (ArraySize(barLog.recs) == 0)
+      {
+         Fail("bar " + IntegerToString(k) + ": no gate records produced");
+         EndTest();
+         return;
+      }
+
+      // Every record for this evaluation carries this bar's time (so the CSV's
+      // distinct times equal the bars evaluated).
+      for (int i = 0; i < ArraySize(barLog.recs); i++)
+      {
+         if (barLog.recs[i].time != full[k].t)
+         {
+            Fail("bar " + IntegerToString(k) + ": record " + barLog.recs[i].gate
+                 + " is stamped with " + TimeToString(barLog.recs[i].time)
+                 + ", expected the M5 bar time " + TimeToString(full[k].t));
+            EndTest();
+            return;
+         }
+      }
+
+      // No-entry bars must carry a non-empty short-circuit reason.
+      if (!sr.entry && StringLen(sr.shortCircuit) == 0)
+      {
+         Fail("bar " + IntegerToString(k) + ": no entry and no non-empty short-circuit reason");
+         EndTest();
+         return;
+      }
+
+      for (int i = 0; i < ArraySize(barLog.recs); i++)
+      {
+         if (barLog.recs[i].stage == "Retest" && barLog.recs[i].gate == "Entry")
+            entryGatesA++;
+         LogGate(barLog.recs[i]);
+         expectedA++;
+      }
+
+      if (!TimeIn(seenTimes, distinctTimes, full[k].t))
+      {
+         if (distinctTimes >= 64)
+         {
+            Fail("too many distinct bar times to track");
+            EndTest();
+            return;
+         }
+         seenTimes[distinctTimes] = full[k].t;
+         distinctTimes++;
+      }
+
+      if (sr.entry)
+      {
+         entryBar = k;
+         last = sr.decision;
+      }
+   }
+
+   if (distinctTimes != ArraySize(full))
+   {
+      Fail("distinct bar times " + IntegerToString(distinctTimes)
+           + " != bars evaluated " + IntegerToString(ArraySize(full)));
+      EndTest();
+      return;
+   }
+
+   if (entryBar != 17)
+   {
+      Fail("expected the full chain to enter at bar 17, entered at bar "
+           + IntegerToString(entryBar));
+      EndTest();
+      return;
+   }
+   if (last.dir != DIR_BUY || MathAbs(last.pullbackLow - 98.75) > 1e-9
+       || MathAbs(last.slPrice - 98.75) > 1e-9)
+   {
+      Fail("entry decision mismatch: dir=" + DirToString(last.dir)
+           + " pullbackLow=" + DoubleToString(last.pullbackLow, 5)
+           + " slPrice=" + DoubleToString(last.slPrice, 5)
+           + " (expected BUY 98.75/98.75)");
+      EndTest();
+      return;
+   }
+   if (entryGatesA != 1)
+   {
+      Fail("expected exactly one Retest/Entry gate across the full chain, got "
+           + IntegerToString(entryGatesA));
+      EndTest();
+      return;
+   }
+
+   // -------------------------------------------------------------------------
+   // (c) Pure risk path with injected snapshots (no broker).
+   // -------------------------------------------------------------------------
+   Decision d = last;
+   d.triggerPrice = full[17].c;   // decision-time price = confirming M5 close
+
+   SymProps sp;
+   sp.symbol       = "DIAG_TEST";
+   sp.point        = 0.01;
+   sp.tickSize     = 0.01;
+   sp.tickValue    = 1.0;      // -> valuePerPrice 100
+   sp.contractSize = 1.0;
+   sp.lotMin       = 0.01;
+   sp.lotMax       = 100.0;
+   sp.lotStep      = 0.01;
+   sp.stopsLevel   = 5;
+   sp.freezeLevel  = 0;
+   sp.digits       = 2;
+
+   AcctProps ap;
+   ap.balance      = 10000.0;
+   ap.equity       = 10000.0;
+   ap.marginFree   = 1000000.0;
+   ap.marginPerLot = 0.0;     // the pure core does not decide margin here
+
+   double lot = 0.0;
+   ENUM_RISK_RESULT why = RR_OK;
+   bool ok = CalcLot(d, d.triggerPrice, sp, ap, 0.01, 0.05, lot, why);
+   if (!ok || why != RR_OK || lot <= 0.0)
+   {
+      Fail("CalcLot at the trigger should succeed, got why=" + RiskResultName(why)
+           + " lot=" + DoubleToString(lot, 8));
+      EndTest();
+      return;
+   }
+   LogDiagRow("Risk", "CalcLOT_OK", lot, 0.0, true,
+              "trigger fill ok: lot=" + DoubleToString(lot, 4)
+              + " trigger=" + DoubleToString(d.triggerPrice, 5),
+              "M5", full[17].t);
+   expectedA++;
+
+   double lot2 = 0.0;
+   ENUM_RISK_RESULT why2 = RR_OK;
+   bool ok2 = CalcLot(d, d.triggerPrice + 3.0, sp, ap, 0.01, 0.05, lot2, why2);
+   if (ok2 || why2 != RR_BEYOND_DEVIATION || lot2 != 0.0)
+   {
+      Fail("CalcLot beyond deviation should refuse with RR_BEYOND_DEVIATION, got ok="
+           + (ok2 ? "true" : "false") + " why=" + RiskResultName(why2)
+           + " lot=" + DoubleToString(lot2, 8));
+      EndTest();
+      return;
+   }
+   LogDiagRow("Risk", "CalcLOT_DEV", 0.0, 0.0, false,
+              "beyond deviation refused: why=" + RiskResultName(why2),
+              "M5", full[17].t);
+   expectedA++;
+
+   if (DiagnosticsRowsWritten() != expectedA)
+   {
+      Fail("CSV A row counter: expected " + IntegerToString(expectedA)
+           + " appended rows, counter says " + IntegerToString(DiagnosticsRowsWritten()));
+      EndTest();
+      return;
+   }
+
+   int linesA = 0;
+   string firstA = "";
+   linesA = CountCsvLines(DiagnosticsPath(), firstA);
+   if (linesA != 1 + expectedA)
+   {
+      Fail("CSV A: expected " + IntegerToString(1 + expectedA)
+           + " non-empty lines (header + " + IntegerToString(expectedA)
+           + " rows), got " + IntegerToString(linesA));
+      EndTest();
+      return;
+   }
+   if (StringFind(firstA, "short_circuit_reason") < 0)
+   {
+      Fail("CSV A: header does not contain short_circuit_reason: " + firstA);
+      EndTest();
+      return;
+   }
+
+   // -------------------------------------------------------------------------
+   // Sub-case B: H4 bullish / H1 bearish -> the bias gate short-circuits every
+   // bar; no entry, but a non-empty reason and a full log on every bar.
+   // -------------------------------------------------------------------------
+   string fileB = TestCsvName("B");
+   if (!DiagnosticsInit(fileB))
+   {
+      Fail("cannot initialize diagnostics CSV " + fileB);
+      EndTest();
+      return;
+   }
+
+   int expectedB = 0;
+   int barsB = 0;
+   StrategyEngine eng2;
+   StrategyInit(eng2, cfg);
+   GateLog   barLogB;
+   StrategyResult srB;
+
+   for (int k = 0; k < ArraySize(full); k++)
+   {
+      Bar prefix[];
+      ArrayResize(prefix, k + 1);
+      for (int j = 0; j <= k; j++)
+         prefix[j] = full[j];
+
+      ArrayResize(barLogB.recs, 0);
+      StrategyStep(eng2, prefix, m15, h4bull, h1bear, poi, cfg, 2, barLogB, srB);
+
+      if (ArraySize(barLogB.recs) == 0)
+      {
+         Fail("conflict bar " + IntegerToString(k) + ": no gate records produced");
+         EndTest();
+         return;
+      }
+      if (srB.entry)
+      {
+         Fail("conflict bar " + IntegerToString(k) + ": bias gate must not allow an entry");
+         EndTest();
+         return;
+      }
+      if (StringLen(srB.shortCircuit) == 0)
+      {
+         Fail("conflict bar " + IntegerToString(k)
+              + ": no non-empty short-circuit reason (BiasAgrees must block with a why)");
+         EndTest();
+         return;
+      }
+
+      for (int i = 0; i < ArraySize(barLogB.recs); i++)
+      {
+         LogGate(barLogB.recs[i]);
+         expectedB++;
+      }
+      barsB++;
+   }
+
+   if (barsB != ArraySize(full))
+   {
+      Fail("conflict sub-case evaluated " + IntegerToString(barsB)
+           + " bars, expected " + IntegerToString(ArraySize(full)));
+      EndTest();
+      return;
+   }
+
+   int linesB = 0;
+   string firstB = "";
+   linesB = CountCsvLines(DiagnosticsPath(), firstB);
+   if (linesB != 1 + expectedB)
+   {
+      Fail("CSV B: expected " + IntegerToString(1 + expectedB)
+           + " non-empty lines (header + " + IntegerToString(expectedB)
+           + " rows), got " + IntegerToString(linesB));
+      EndTest();
+      return;
+   }
+   if (StringFind(firstB, "short_circuit_reason") < 0)
+   {
+      Fail("CSV B: header does not contain short_circuit_reason: " + firstB);
+      EndTest();
+      return;
+   }
+
+   // Best-effort cleanup of the temporary CSVs (the assertions above are the
+   // evidence; leaving them would accumulate one pair per test run).
+   FileDelete(fileA);
+   FileDelete(fileB);
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
 // Summary.
 // ---------------------------------------------------------------------------
 bool RunAll()
@@ -2716,6 +3190,8 @@ bool RunAll()
    TestOnePosition();
    TestSlNeverAgainst();
    Test3RPlan();
+
+   TestGateLogCompleteness();
 
    int passed = 0;
    for (int i = 0; i < g_n; i++)
