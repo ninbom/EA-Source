@@ -617,36 +617,31 @@ void TestPOIFVG()
 {
    BeginTest("TestPOIFVG");
 
-   // 5-bar sequence: two neutral bars, then a bullish 3-candle FVG (bars 2,3,4).
-   // bar2.low > bar0.high  -> gap; zone = [bar0.high, bar2.low].
-   Bar bars[];
-   ArrayResize(bars, 5);
-   int i;
-   for (i = 0; i < 5; i++)
-   {
-      bars[i].t   = D'2026.01.05 00:00' + i * 900;   // M15
-      bars[i].o   = 200.0;
-      bars[i].h   = 201.0;
-      bars[i].l   = 199.0;
-      bars[i].c   = 200.5;
-   }
-
-   // FVG on bars 2,3,4: bar2 low (199.5) must be > bar0 high (199.0).
-   // Make bars 0..4 explicit so the gap is unambiguous.
-   bars[0].h = 199.0;
-   bars[1].h = 199.5;
-   bars[2].l = 199.8;   // > bars[0].h (199.0) -> bullish gap
-   bars[2].h = 200.0;
-   bars[2].c = 200.2;
-   bars[3].l = 200.0; bars[3].h = 201.0; bars[3].c = 200.8;
-   bars[4].l = 200.5; bars[4].h = 202.0; bars[4].c = 201.5;
+   // 5-bar sequence with exactly one bullish FVG, on the triple (bars[0],bars[1],bars[2]):
+   // bars[2].low (199.8) > bars[0].high (199.0) -> zone = [bars[0].high, bars[2].low] = [199.0, 199.8].
+   //
+   // Layout matters: the engine slides a 3-wide window, i = 2..n-1, so 5 bars produce
+   // three triples: (0,1,2), (1,2,3), (2,3,4). Triples (1,2,3) and (2,3,4) must NOT gap,
+   // which pins the middle and tail bars: bars[3].low <= bars[1].high and bars[4].low <= bars[2].high
+   // (and the mirror for down-gaps). bars[1] is deliberately a big high bar so bars[3] can
+   // follow without opening a second gap.
+   // All bars are well-formed (low <= min(open,close) and high >= max(open,close)).
+   // bars[0] is a bearish candle, which also makes the engine emit a POI_ORDER for it;
+   // the assertion below filters on kind == POI_FVG, so that is expected (and is what
+   // guards against the old "counted the OB as an FVG" bug).
+   Bar bars[5];
+   bars[0].t = D'2026.01.05 00:00'; bars[0].o = 198.9; bars[0].h = 199.0; bars[0].l = 198.5; bars[0].c = 198.8;
+   bars[1].t = D'2026.01.05 00:15'; bars[1].o = 199.0; bars[1].h = 200.1; bars[1].l = 198.7; bars[1].c = 199.9;
+   bars[2].t = D'2026.01.05 00:30'; bars[2].o = 199.9; bars[2].h = 200.6; bars[2].l = 199.8; bars[2].c = 200.4;
+   bars[3].t = D'2026.01.05 00:45'; bars[3].o = 200.0; bars[3].h = 201.0; bars[3].l = 199.9; bars[3].c = 200.7;
+   bars[4].t = D'2026.01.05 01:00'; bars[4].o = 200.8; bars[4].h = 202.0; bars[4].l = 200.5; bars[4].c = 201.6;
 
    POI pois[];
    DetectPOIs(bars, pois);
 
    bool foundFVG = false;
    int fvgCount = 0;
-   for (i = 0; i < ArraySize(pois); i++)
+   for (int i = 0; i < ArraySize(pois); i++)
    {
       if (pois[i].kind == POI_FVG && pois[i].bullish)
       {
