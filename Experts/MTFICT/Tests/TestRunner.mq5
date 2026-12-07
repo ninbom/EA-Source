@@ -1,4 +1,4 @@
-// TestRunner.mq5 ??synthetic-series test harness (Task 1).
+// TestRunner.mq5 — synthetic-series test harness (Tasks 1-6; Tasks 1-5 unchanged).
 //
 // Runs standalone in the MT5 strategy tester: compile into Experts/MTFICT/Tests/TestRunner.mq5,
 // attach to a DEMO chart, press Start. Every test prints PASS/FAIL to the Experts log and to
@@ -14,6 +14,7 @@
 #include "..\Core\POIEngine.mqh"
 #include "..\Core\M5ExecutionEngine.mqh"
 #include "..\Core\RiskManager.mqh"
+#include "..\Core\PositionManager.mqh"   // pure Task 6 helpers only (no broker file here)
 
 // ---------------------------------------------------------------------------
 // Test harness
@@ -2131,6 +2132,540 @@ void TestAtOrBeyondSl()
 }
 
 // ---------------------------------------------------------------------------
+// Task 6 — execution management, one-position rule, 3R plan, daily caps
+// (Core/PositionManager.mqh — PURE helpers only).
+//
+// The broker-touching layer (PositionManagerBroker.mqh: SendEntry/HasOwnPosition/
+// Manage building MqlTradeRequest objects and applying partial closes/SL moves)
+// is deliberately NOT included here: it is verified in-tester / by a demo order,
+// which is the plan's accepted risk boundary. These tests drive the injected
+// sources: a scripted TradeRecord history for the daily caps and a scripted
+// PositionInfo array for the one-position rule; the 3R tests drive a scripted
+// price path through ManagedPosition/ManagePlan (ApplyManagePlan advances the
+// snapshot, so a whole path can be scripted with no broker).
+//
+// Definitions under test (documented in PositionManager.mqh):
+//  * TradesToday = distinct positions CLOSED in [dayStart, now]; partial closes
+//    of one position count once; open/out-of-day/future deals don't count.
+//  * DailyLossLimitHit = (dayStartEquity - currentEquity) >= dayStartEquity*
+//    maxDailyLossPct, with currentEquity = balance + floating P/L (so open
+//    losing trades count); dayStartEquity <= 0 fails CLOSED.
+//  * CanEnterToday = tradesToday < maxTradesPerDay AND !dailyLossHit (at the cap,
+//    new entries stop).
+//  * HasOwnPosition = any position with this magic on this symbol (direction
+//    irrelevant). Netting-account caveat: a foreign opposite position can merge
+//    on netting; this EA must be the only trader of the symbol.
+//  * 3R: half at 2R (once), remainder BE at 1R, then trail by step from the best
+//    favorable extreme; the SL never moves against the position.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// TestDailyCounter
+// ---------------------------------------------------------------------------
+void TestDailyCounter()
+{
+   BeginTest("TestDailyCounter");
+
+   const datetime dayStart = D'2026.03.05 00:00';
+   const datetime now      = D'2026.03.05 15:30';
+
+   TradeRecord trades[];
+   ArrayResize(trades, 8);
+   trades[0].positionId = 100; trades[0].time = dayStart;        trades[0].profit = 3.0;   // exactly dayStart: counts (inclusive)
+   trades[1].positionId = 101; trades[1].time = dayStart + 3600;  trades[1].profit = 10.0;
+   trades[2].positionId = 102; trades[2].time = dayStart + 7200;  trades[2].profit = -5.0;
+   trades[3].positionId = 103; trades[3].time = dayStart + 10800; trades[3].profit = 7.0;
+   // One position closed in two pieces: partial closes must not double-count.
+   trades[4].positionId = 105; trades[4].time = dayStart + 14400; trades[4].profit = 1.0;
+   trades[5].positionId = 105; trades[5].time = dayStart + 18000; trades[5].profit = 2.0;
+   // Yesterday: out of day.
+   trades[6].positionId = 104; trades[6].time = dayStart - 3600;  trades[6].profit = 100.0;
+   // Future relative to now: not a closed trade yet at the evaluation time.
+   trades[7].positionId = 106; trades[7].time = now + 3600;       trades[7].profit = 50.0;
+
+   int today = TradesTodayFromSource(dayStart, now, trades);
+   if (today != 5)
+   {
+      Fail("TradesTodayFromSource expected 5 distinct positions closed today (100,101,102,103,105; 105 counted once for its two partial closes; yesterday 104 and future 106 excluded), got "
+           + IntegerToString(today));
+      EndTest();
+      return;
+   }
+
+   // At the cap new entries stop; one below the cap they pass.
+   if (CanEnterTodayFromSource(today, false, 5))
+   {
+      Fail("CanEnterTodayFromSource must block at tradesToday == maxTradesPerDay (5/5)");
+      EndTest();
+      return;
+   }
+   if (!CanEnterTodayFromSource(today - 1, false, 5))
+   {
+      Fail("CanEnterTodayFromSource must allow at 4/5");
+      EndTest();
+      return;
+   }
+   if (CanEnterTodayFromSource(0, true, 100))
+   {
+      Fail("CanEnterTodayFromSource must block when the daily loss limit is hit");
+      EndTest();
+      return;
+   }
+
+   // Daily loss: day-start equity 10000, 2% cap = 200.
+   if (!DailyLossLimitHitFromSource(10000.0, 9800.0, 0.02))
+   {
+      Fail("daily loss 200.0 == 2% of 10000 must be a hit (equality boundary)");
+      EndTest();
+      return;
+   }
+   if (DailyLossLimitHitFromSource(10000.0, 9801.0, 0.02))
+   {
+      Fail("daily loss 199.0 < 200 must NOT be a hit");
+      EndTest();
+      return;
+   }
+   if (DailyLossLimitHitFromSource(10000.0, 10200.0, 0.02))
+   {
+      Fail("profit above day-start equity must NOT be a hit");
+      EndTest();
+      return;
+   }
+   if (!DailyLossLimitHitFromSource(0.0, 9000.0, 0.02))
+   {
+      Fail("missing day-start equity must fail CLOSED (return true)");
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// TestOnePosition
+//
+// HasOwnPositionFromSource is true when a snapshot has this magic on this symbol,
+// false for a different magic and for the same magic on another symbol; an empty
+// source is false. Direction is irrelevant.
+//
+// Netting-account caveat (documented, design 5.6): on a netting account an
+// opposite-direction position from another EA can merge into ours, so the magic
+// check cannot see it. This EA must be the only one trading the symbol; on a
+// hedging account the rule is exact.
+// ---------------------------------------------------------------------------
+void TestOnePosition()
+{
+   BeginTest("TestOnePosition");
+
+   PositionInfo own[1];
+   own[0].ticket = 1; own[0].magic = 777; own[0].symbol = "XAUUSD.m"; own[0].isLong = true;
+   if (!HasOwnPositionFromSource(own, 777, "XAUUSD.m"))
+   {
+      Fail("HasOwnPositionFromSource must find a position with this magic on this symbol");
+      EndTest();
+      return;
+   }
+
+   // A different magic on the same symbol must not count (query this EA's magic).
+   PositionInfo foreignMagic[1];
+   foreignMagic[0].ticket = 2; foreignMagic[0].magic = 888; foreignMagic[0].symbol = "XAUUSD.m"; foreignMagic[0].isLong = false;
+   if (HasOwnPositionFromSource(foreignMagic, 777, "XAUUSD.m"))
+   {
+      Fail("HasOwnPositionFromSource must NOT match a different magic (888) when querying 777");
+      EndTest();
+      return;
+   }
+
+   // This EA's magic on another symbol must not count (query this EA's magic).
+   PositionInfo otherSymbol[1];
+   otherSymbol[0].ticket = 3; otherSymbol[0].magic = 777; otherSymbol[0].symbol = "EURUSD"; otherSymbol[0].isLong = true;
+   if (HasOwnPositionFromSource(otherSymbol, 777, "XAUUSD.m"))
+   {
+      Fail("HasOwnPositionFromSource must NOT match this EA's magic on another symbol");
+      EndTest();
+      return;
+   }
+   if (!HasOwnPositionFromSource(otherSymbol, 777, "EURUSD"))
+   {
+      Fail("HasOwnPositionFromSource must match this EA's magic on its own symbol (EURUSD)");
+      EndTest();
+      return;
+   }
+
+   // Direction is irrelevant: a short own position still blocks.
+   PositionInfo ownShort[1];
+   ownShort[0].ticket = 4; ownShort[0].magic = 777; ownShort[0].symbol = "XAUUSD.m"; ownShort[0].isLong = false;
+   if (!HasOwnPositionFromSource(ownShort, 777, "XAUUSD.m"))
+   {
+      Fail("HasOwnPositionFromSource must return true for a short own position");
+      EndTest();
+      return;
+   }
+
+   PositionInfo none[];
+   if (HasOwnPositionFromSource(none, 777, "XAUUSD.m"))
+   {
+      Fail("HasOwnPositionFromSource must return false for an empty source");
+      EndTest();
+      return;
+   }
+
+   Print("    NOTE netting-account caveat: a foreign opposite position on the same symbol can merge on netting; this EA must be the only trader of the symbol (hedging accounts are exact).");
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// 3R planner test fixtures (pure; no broker).
+// ---------------------------------------------------------------------------
+void InitManageSettings(ManageSettings &st)
+{
+   st.partialR        = 2.0;
+   st.beR             = 1.0;
+   st.trailStartR     = 1.0;    // trail is strict: r > trailStartR
+   st.trailStepPrice  = 0.5;
+   st.partialFraction = 0.5;
+   st.lotStep         = 0.01;
+   st.lotMin          = 0.01;
+}
+
+void InitManagedLong(ManagedPosition &p, double entry, double initSL, double vol,
+                     double high, double low, bool partialTaken)
+{
+   p.ticket          = 1;
+   p.isLong          = true;
+   p.volume          = vol;
+   p.entry           = entry;
+   p.initialSL       = initSL;
+   p.currentSL       = initSL;
+   p.highSinceEntry  = high;
+   p.lowSinceEntry   = low;
+   p.partialTaken    = partialTaken;
+}
+
+void InitManagedShort(ManagedPosition &p, double entry, double initSL, double vol,
+                      double high, double low, bool partialTaken)
+{
+   p.ticket          = 2;
+   p.isLong          = false;
+   p.volume          = vol;
+   p.entry           = entry;
+   p.initialSL       = initSL;
+   p.currentSL       = initSL;
+   p.highSinceEntry  = high;
+   p.lowSinceEntry   = low;
+   p.partialTaken    = partialTaken;
+}
+
+// ---------------------------------------------------------------------------
+// TestSlNeverAgainst
+//
+// Scripted price paths for BUY and SELL. For every tick: while R < 1R the plan
+// must produce NO SL move at all (an against-first path must not tighten early),
+// and whenever it does move the SL it must strictly improve (BUY strictly higher,
+// SELL strictly lower) and stay on the valid side of the market. A deep retrace
+// after the trail must not lower/raise the stop back toward the current price:
+// the trail is measured from the favorable extreme, not the current price.
+// ---------------------------------------------------------------------------
+void TestSlNeverAgainst()
+{
+   BeginTest("TestSlNeverAgainst");
+   ManageSettings st;
+   InitManageSettings(st);
+
+   // ---------------- BUY: against first, then 1R, 2R, then a retrace ----------------
+   ManagedPosition pos;
+   InitManagedLong(pos, 100.0, 95.0, 1.0, 100.0, 100.0, false);
+   double high  = 100.0;
+   double path[] = {97.0, 96.5, 98.0, 99.0, 100.5, 101.0, 103.0, 105.0, 106.0, 108.0, 110.0, 109.0, 107.0, 104.0};
+   bool   beReached = false;
+
+   for (int i = 0; i < ArraySize(path); i++)
+   {
+      double px = path[i];
+      if (px > high) high = px;
+      pos.highSinceEntry = high;
+      if (px < pos.lowSinceEntry) pos.lowSinceEntry = px;
+
+      double r = (px - pos.entry) / (pos.entry - pos.initialSL);
+      if (r >= st.beR) beReached = true;
+
+      ManagePlan plan = DecideManagementPlan(pos, px, st);
+
+      if (!beReached && plan.hasSL)
+      {
+         Fail("BUY premature SL move before 1R at price " + DoubleToString(px, 2)
+              + " (r=" + DoubleToString(r, 4) + "): " + plan.reason);
+         EndTest();
+         return;
+      }
+      if (plan.hasSL && !(plan.newSL > pos.currentSL))
+      {
+         Fail("BUY SL did not strictly improve at price " + DoubleToString(px, 2) + ": "
+              + DoubleToString(plan.newSL, 5) + " <= currentSL " + DoubleToString(pos.currentSL, 5));
+         EndTest();
+         return;
+      }
+      if (plan.hasSL && !(plan.newSL < px))
+      {
+         Fail("BUY proposed an invalid SL at/above the current price " + DoubleToString(px, 2)
+              + ": " + DoubleToString(plan.newSL, 5));
+         EndTest();
+         return;
+      }
+
+      pos = ApplyManagePlan(pos, plan);
+   }
+
+   if (MathAbs(pos.currentSL - 109.5) > 1e-9)
+   {
+      Fail("BUY final SL should be high(110.0) - step(0.5) = 109.5, got "
+           + DoubleToString(pos.currentSL, 5));
+      EndTest();
+      return;
+   }
+
+   // ---------------- SELL mirror ----------------
+   ManagedPosition spos;
+   InitManagedShort(spos, 100.0, 105.0, 1.0, 100.0, 100.0, false);
+   double low   = 100.0;
+   double spath[] = {102.0, 103.0, 101.5, 100.5, 99.0, 98.0, 97.0, 95.0, 94.0, 92.0, 90.0, 91.0, 93.0, 96.0};
+   bool   sBeReached = false;
+
+   for (int i = 0; i < ArraySize(spath); i++)
+   {
+      double px = spath[i];
+      if (px < low) low = px;
+      spos.lowSinceEntry = low;
+      if (px > spos.highSinceEntry) spos.highSinceEntry = px;
+
+      double r = (spos.initialSL - px) / (spos.initialSL - spos.entry);
+      if (r >= st.beR) sBeReached = true;
+
+      ManagePlan plan = DecideManagementPlan(spos, px, st);
+
+      if (!sBeReached && plan.hasSL)
+      {
+         Fail("SELL premature SL move before 1R at price " + DoubleToString(px, 2)
+              + " (r=" + DoubleToString(r, 4) + "): " + plan.reason);
+         EndTest();
+         return;
+      }
+      if (plan.hasSL && !(plan.newSL < spos.currentSL))
+      {
+         Fail("SELL SL did not strictly improve at price " + DoubleToString(px, 2) + ": "
+              + DoubleToString(plan.newSL, 5) + " >= currentSL " + DoubleToString(spos.currentSL, 5));
+         EndTest();
+         return;
+      }
+      if (plan.hasSL && !(plan.newSL > px))
+      {
+         Fail("SELL proposed an invalid SL at/below the current price " + DoubleToString(px, 2)
+              + ": " + DoubleToString(plan.newSL, 5));
+         EndTest();
+         return;
+      }
+
+      spos = ApplyManagePlan(spos, plan);
+   }
+
+   if (MathAbs(spos.currentSL - 90.5) > 1e-9)
+   {
+      Fail("SELL final SL should be low(90.0) + step(0.5) = 90.5, got "
+           + DoubleToString(spos.currentSL, 5));
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// Test3RPlan
+//
+// The 3R plan as four observable stages, BUY with the exact mirror:
+//   1) 0.4R (102): no action.
+//   2) exactly 1R (105): SL_ONLY to BE 100.0 (trail is strict at r > 1R, so the
+//      1R tick is BE only, not trail).
+//   3) 2R (110): SL_AND_PARTIAL, closeVolume 0.5 of 1.0, newSL = high - 0.5 = 109.5.
+//   4) 110.5: no second partial (partialTaken), trail extends to 110.0.
+//   5) retrace to 108: NO SL move (the naive current-price trail would lower 109.5
+//      to 107.5); the SL stays at the high-water trail.
+// SELL mirror: 1R (95) BE to 100, 2R (90) partial 0.5 + trail 90.5, then a
+// retrace to 93 must not raise the SL.
+// ---------------------------------------------------------------------------
+void Test3RPlan()
+{
+   BeginTest("Test3RPlan");
+   ManageSettings st;
+   InitManageSettings(st);
+
+   // ---------------- BUY ----------------
+   ManagedPosition pos;
+   InitManagedLong(pos, 100.0, 95.0, 1.0, 100.0, 100.0, false);
+
+   ManagePlan p1 = DecideManagementPlan(pos, 102.0, st);   // 0.4R
+   if (p1.action != MGMT_NONE || p1.hasSL || p1.hasPartial)
+   {
+      Fail("3R BUY 0.4R must be NONE, got action=" + IntegerToString((int)p1.action)
+           + " newSL=" + DoubleToString(p1.newSL, 5) + " partial=" + DoubleToString(p1.closeVolume, 5)
+           + " reason=" + p1.reason);
+      EndTest();
+      return;
+   }
+
+   pos.highSinceEntry = 105.0;
+   pos.lowSinceEntry  = 97.0;
+   ManagePlan p2 = DecideManagementPlan(pos, 105.0, st);    // exactly 1R
+   if (p2.action != MGMT_SL_ONLY || MathAbs(p2.newSL - 100.0) > 1e-9 || p2.hasPartial)
+   {
+      Fail("3R BUY exactly 1R must be SL_ONLY to BE 100.0 (no trail yet), got action="
+           + IntegerToString((int)p2.action) + " newSL=" + DoubleToString(p2.newSL, 5)
+           + " partial=" + DoubleToString(p2.closeVolume, 5) + " reason=" + p2.reason);
+      EndTest();
+      return;
+   }
+   pos = ApplyManagePlan(pos, p2);
+   if (MathAbs(pos.currentSL - 100.0) > 1e-9)
+   {
+      Fail("3R BUY apply: SL expected 100.0, got " + DoubleToString(pos.currentSL, 5));
+      EndTest();
+      return;
+   }
+
+   pos.highSinceEntry = 110.0;
+   ManagePlan p3 = DecideManagementPlan(pos, 110.0, st);    // exactly 2R
+   if (p3.action != MGMT_SL_AND_PARTIAL)
+   {
+      Fail("3R BUY exactly 2R must be SL_AND_PARTIAL, got action="
+           + IntegerToString((int)p3.action) + " reason=" + p3.reason);
+      EndTest();
+      return;
+   }
+   if (MathAbs(p3.closeVolume - 0.5) > 1e-9)
+   {
+      Fail("3R BUY partial volume expected 0.5, got " + DoubleToString(p3.closeVolume, 5));
+      EndTest();
+      return;
+   }
+   if (MathAbs(p3.newSL - 109.5) > 1e-9)
+   {
+      Fail("3R BUY trail SL expected 109.5 (high 110 - step 0.5), got " + DoubleToString(p3.newSL, 5));
+      EndTest();
+      return;
+   }
+   pos = ApplyManagePlan(pos, p3);
+   if (MathAbs(pos.volume - 0.5) > 1e-9 || !pos.partialTaken)
+   {
+      Fail("3R BUY apply: expected volume 0.5 and partialTaken=true, got volume="
+           + DoubleToString(pos.volume, 5) + " partialTaken=" + (pos.partialTaken ? "true" : "false"));
+      EndTest();
+      return;
+   }
+
+   pos.highSinceEntry = 110.5;
+   ManagePlan p4 = DecideManagementPlan(pos, 110.5, st);    // above 2R, after the partial
+   if (p4.hasPartial)
+   {
+      Fail("3R BUY must not partial twice (partialTaken), closeVolume=" + DoubleToString(p4.closeVolume, 5));
+      EndTest();
+      return;
+   }
+   if (MathAbs(p4.newSL - 110.0) > 1e-9)
+   {
+      Fail("3R BUY trail after 110.5 expected 110.0, got " + DoubleToString(p4.newSL, 5));
+      EndTest();
+      return;
+   }
+   pos = ApplyManagePlan(pos, p4);
+
+   // Retrace: the SL must stay at the high-water trail (110.0), not drop to 107.5.
+   ManagePlan p5 = DecideManagementPlan(pos, 108.0, st);
+   if (p5.hasSL || p5.hasPartial)
+   {
+      Fail("3R BUY retrace to 108 must not move the SL/partial (high-water trail 110.0), got action="
+           + IntegerToString((int)p5.action) + " newSL=" + DoubleToString(p5.newSL, 5)
+           + " reason=" + p5.reason);
+      EndTest();
+      return;
+   }
+   if (MathAbs(pos.currentSL - 110.0) > 1e-9)
+   {
+      Fail("3R BUY SL changed on a retrace: expected 110.0, got " + DoubleToString(pos.currentSL, 5));
+      EndTest();
+      return;
+   }
+
+   // ---------------- SELL mirror ----------------
+   ManagedPosition spos;
+   InitManagedShort(spos, 100.0, 105.0, 1.0, 100.0, 100.0, false);
+
+   ManagePlan q1 = DecideManagementPlan(spos, 103.0, st);   // against: -0.4R
+   if (q1.action != MGMT_NONE || q1.hasSL || q1.hasPartial)
+   {
+      Fail("3R SELL against price must be NONE, got action=" + IntegerToString((int)q1.action)
+           + " reason=" + q1.reason);
+      EndTest();
+      return;
+   }
+
+   spos.lowSinceEntry  = 95.0;
+   spos.highSinceEntry = 103.0;
+   ManagePlan q2 = DecideManagementPlan(spos, 95.0, st);    // exactly 1R
+   if (q2.action != MGMT_SL_ONLY || MathAbs(q2.newSL - 100.0) > 1e-9 || q2.hasPartial)
+   {
+      Fail("3R SELL exactly 1R must be SL_ONLY to BE 100.0, got action="
+           + IntegerToString((int)q2.action) + " newSL=" + DoubleToString(q2.newSL, 5)
+           + " reason=" + q2.reason);
+      EndTest();
+      return;
+   }
+   spos = ApplyManagePlan(spos, q2);
+
+   spos.lowSinceEntry = 90.0;
+   ManagePlan q3 = DecideManagementPlan(spos, 90.0, st);    // exactly 2R
+   if (q3.action != MGMT_SL_AND_PARTIAL)
+   {
+      Fail("3R SELL exactly 2R must be SL_AND_PARTIAL, got action="
+           + IntegerToString((int)q3.action) + " reason=" + q3.reason);
+      EndTest();
+      return;
+   }
+   if (MathAbs(q3.closeVolume - 0.5) > 1e-9)
+   {
+      Fail("3R SELL partial volume expected 0.5, got " + DoubleToString(q3.closeVolume, 5));
+      EndTest();
+      return;
+   }
+   if (MathAbs(q3.newSL - 90.5) > 1e-9)
+   {
+      Fail("3R SELL trail SL expected 90.5 (low 90 + step 0.5), got " + DoubleToString(q3.newSL, 5));
+      EndTest();
+      return;
+   }
+   spos = ApplyManagePlan(spos, q3);
+
+   // Retrace up: must not raise the 90.5 stop.
+   ManagePlan q4 = DecideManagementPlan(spos, 93.0, st);
+   if (q4.hasSL || q4.hasPartial)
+   {
+      Fail("3R SELL retrace to 93 must not move the SL/partial (high-water trail 90.5), got action="
+           + IntegerToString((int)q4.action) + " newSL=" + DoubleToString(q4.newSL, 5)
+           + " reason=" + q4.reason);
+      EndTest();
+      return;
+   }
+   if (MathAbs(spos.currentSL - 90.5) > 1e-9)
+   {
+      Fail("3R SELL SL changed on a retrace: expected 90.5, got " + DoubleToString(spos.currentSL, 5));
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
 // Summary.
 // ---------------------------------------------------------------------------
 bool RunAll()
@@ -2165,6 +2700,11 @@ bool RunAll()
    TestSlTooClose();
    TestBeyondDeviation();
    TestAtOrBeyondSl();
+
+   TestDailyCounter();
+   TestOnePosition();
+   TestSlNeverAgainst();
+   Test3RPlan();
 
    int passed = 0;
    for (int i = 0; i < g_n; i++)
