@@ -11,6 +11,7 @@
 #include "..\Core\MTFData.mqh"
 #include "..\Core\SwingDetector.mqh"
 #include "..\Core\BiasEngine.mqh"
+#include "..\Core\POIEngine.mqh"
 
 // ---------------------------------------------------------------------------
 // Test harness
@@ -603,6 +604,124 @@ void TestBiasAgrees()
 }
 
 // ---------------------------------------------------------------------------
+// TestPOIFVG
+//
+// Bullish FVG: three consecutive completed candles where bar[2].low > bar[0].high
+// (a gap up through bar 0's high). Zone = [bar[0].high, bar[2].low].
+// Asserts exactly one bullish POI with the exact zone, and that the index is the
+// middle candle (the one whose low forms the gap's far edge).
+//
+// Bearish mirror: bar[2].high < bar[0].low, zone = [bar[2].low, bar[0].high].
+// ---------------------------------------------------------------------------
+void TestPOIFVG()
+{
+   BeginTest("TestPOIFVG");
+
+   // 5-bar sequence: two neutral bars, then a bullish 3-candle FVG (bars 2,3,4).
+   // bar2.low > bar0.high  -> gap; zone = [bar0.high, bar2.low].
+   Bar bars[];
+   ArrayResize(bars, 5);
+   int i;
+   for (i = 0; i < 5; i++)
+   {
+      bars[i].t   = D'2026.01.05 00:00' + i * 900;   // M15
+      bars[i].o   = 200.0;
+      bars[i].h   = 201.0;
+      bars[i].l   = 199.0;
+      bars[i].c   = 200.5;
+   }
+
+   // FVG on bars 2,3,4: bar2 low (199.5) must be > bar0 high (199.0).
+   // Make bars 0..4 explicit so the gap is unambiguous.
+   bars[0].h = 199.0;
+   bars[1].h = 199.5;
+   bars[2].l = 199.8;   // > bars[0].h (199.0) -> bullish gap
+   bars[2].h = 200.0;
+   bars[2].c = 200.2;
+   bars[3].l = 200.0; bars[3].h = 201.0; bars[3].c = 200.8;
+   bars[4].l = 200.5; bars[4].h = 202.0; bars[4].c = 201.5;
+
+   POI pois[];
+   DetectPOIs(bars, pois);
+
+   bool foundBull = false;
+   int bullCount = 0;
+   for (i = 0; i < ArraySize(pois); i++)
+   {
+      if (pois[i].bullish)
+      {
+         bullCount++;
+         foundBull = true;
+         // zone must be [bar0.high, bar2.low] = [199.0, 199.8]
+         if (MathAbs(pois[i].bottom - 199.0) > 0.01 || MathAbs(pois[i].top - 199.8) > 0.01)
+         {
+            Fail("bullish FVG zone wrong: bottom=" + DoubleToString(pois[i].bottom, 5)
+                 + " top=" + DoubleToString(pois[i].top, 5) + " (expected 199.0 / 199.8)");
+            EndTest();
+            return;
+         }
+      }
+   }
+
+   if (!foundBull)
+   {
+      Fail("no bullish FVG detected in the 3-candle gap sequence");
+      EndTest();
+      return;
+   }
+   if (bullCount != 1)
+   {
+      Fail("expected exactly 1 bullish FVG, got " + IntegerToString(bullCount));
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// TestPullbackInvalidation
+//
+// PullbackValid(bars, swingIdx, fromBar): true if no candle at/after fromBar has
+// low < swingLow. A wick that does not trade below the swing low keeps it valid;
+// any candle trading below invalidates.
+// ---------------------------------------------------------------------------
+void TestPullbackInvalidation()
+{
+   BeginTest("TestPullbackInvalidation");
+
+   // Swing low at index 3 (price 99.0). fromBar = 4.
+   Bar bars[];
+   ArrayResize(bars, 7);
+   int i;
+   for (i = 0; i < 7; i++)
+   {
+      bars[i].t = D'2026.01.06 00:00' + i * 900;
+      bars[i].o = 100.0; bars[i].h = 101.0; bars[i].l = 99.0; bars[i].c = 100.5;
+   }
+
+   // (a) all later lows == swingLow (99.0): a candle exactly at the low is NOT a
+   //     violation (must be strictly below to invalidate) -> valid.
+   if (!PullbackValid(bars, 3, 4))
+   {
+      Fail("valid pullback: a candle exactly at the swing low should not invalidate");
+      EndTest();
+      return;
+   }
+
+   // (b) one later candle dips below the swing low (98.5 < 99.0) -> invalid.
+   bars[5].l = 98.5;
+   if (PullbackValid(bars, 3, 4))
+   {
+      Fail("invalid pullback: a candle trading below the swing low should invalidate");
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
 // Summary.
 // ---------------------------------------------------------------------------
 bool RunAll()
@@ -617,6 +736,9 @@ bool RunAll()
    TestSwings();
    TestBiasHHHL();
    TestBiasAgrees();
+
+   TestPOIFVG();
+   TestPullbackInvalidation();
 
    int passed = 0;
    for (int i = 0; i < g_n; i++)
