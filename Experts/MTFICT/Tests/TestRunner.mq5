@@ -834,6 +834,113 @@ void BuildFullChain(Bar &out[])
 }
 
 // ---------------------------------------------------------------------------
+// Task 3 / POIEngine mitigation test.
+//
+// DetectPOIs must mark a POI mitigated when a later BODY closes through the POI's
+// NEAR side (breakdown): bullish close < bottom, bearish close > top. A close
+// beyond the far/up side is continuation and must NOT mitigate. This is the
+// corrected direction (the old code had it inverted).
+// ---------------------------------------------------------------------------
+int FindPOI(const POI &pois[], ENUM_POI_KIND kind, bool bullish, int bornBar)
+{
+   for (int k = 0; k < ArraySize(pois); k++)
+      if (pois[k].kind == kind && pois[k].bullish == bullish && pois[k].bornBar == bornBar)
+         return k;
+   return -1;
+}
+
+bool FvgMitigatedCheck(const Bar &bars[], ENUM_POI_KIND kind, bool bullish, int bornBar,
+                      bool expectMitigated, string &failDetail)
+{
+   POI pois[];
+   DetectPOIs(bars, pois);
+   int idx = FindPOI(pois, kind, bullish, bornBar);
+   if (idx < 0)
+   {
+      failDetail = "target POI not found";
+      return false;
+   }
+   if (pois[idx].mitigated != expectMitigated)
+   {
+      failDetail = StringFormat("mitigated=%d expected=%d",
+                               pois[idx].mitigated ? 1 : 0, expectMitigated ? 1 : 0);
+      return false;
+   }
+   return true;
+}
+
+void BuildBullishCase(Bar &out[], double o5, double h5, double l5, double c5)
+{
+   ArrayResize(out, 6);
+   SetBar(out[0], 198.9, 199.0, 198.5, 198.8);
+   SetBar(out[1], 199.0, 200.1, 198.7, 199.9);
+   SetBar(out[2], 199.9, 200.6, 199.8, 200.4);
+   SetBar(out[3], 200.0, 201.0, 199.9, 200.7);
+   SetBar(out[4], 200.8, 202.0, 200.5, 201.6);
+   SetBar(out[5], o5, h5, l5, c5);
+   StampBars(out, 6, D'2026.01.05 00:00', 300);
+}
+
+void BuildBearishCase(Bar &out[], double o3, double h3, double l3, double c3)
+{
+   ArrayResize(out, 4);
+   SetBar(out[0], 200.0, 201.0, 199.0, 200.0);
+   SetBar(out[1], 199.0, 200.0, 195.0, 196.0);
+   SetBar(out[2], 195.0, 196.0, 190.0, 191.0);
+   SetBar(out[3], o3, h3, l3, c3);
+   StampBars(out, 4, D'2026.01.05 00:00', 300);
+}
+
+void TestPOIMitigation()
+{
+   BeginTest("TestPOIMitigation");
+
+   string detail;
+
+   // Bullish FVG (bornBar 2, zone [199.0,199.8]): a close below the bottom
+   // mitigates; a close above the top is continuation and does NOT.
+   Bar bull1[];
+   BuildBullishCase(bull1, 199.2, 199.2, 198.5, 198.6);   // close 198.6 < 199.0
+   if (!FvgMitigatedCheck(bull1, POI_FVG, true, 2, true, detail))
+   {
+      Fail("bullish FVG with a close below the bottom should be mitigated: " + detail);
+      EndTest();
+      return;
+   }
+
+   Bar bull2[];
+   BuildBullishCase(bull2, 201.0, 202.0, 200.5, 201.5);   // close 201.5 > 199.8
+   if (!FvgMitigatedCheck(bull2, POI_FVG, true, 2, false, detail))
+   {
+      Fail("bullish FVG with a close above the top must NOT be mitigated: " + detail);
+      EndTest();
+      return;
+   }
+
+   // Bearish FVG (bornBar 2, zone [196.0,199.0]): a close above the top
+   // mitigates; a close below the bottom does NOT.
+   Bar bear1[];
+   BuildBearishCase(bear1, 200.0, 201.0, 198.0, 200.5);   // close 200.5 > 199.0
+   if (!FvgMitigatedCheck(bear1, POI_FVG, false, 2, true, detail))
+   {
+      Fail("bearish FVG with a close above the top should be mitigated: " + detail);
+      EndTest();
+      return;
+   }
+
+   Bar bear2[];
+   BuildBearishCase(bear2, 196.0, 197.0, 193.0, 195.0);   // close 195.0 < 196.0
+   if (!FvgMitigatedCheck(bear2, POI_FVG, false, 2, false, detail))
+   {
+      Fail("bearish FVG with a close below the bottom must NOT be mitigated: " + detail);
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
 // TestSweepRequiresReclaim
 //
 // A low pierces the POI low (100) but later bars never close back above it, so
@@ -983,9 +1090,10 @@ void TestMSSNeedsDisplacement()
 // ---------------------------------------------------------------------------
 // TestFvgMitigated
 //
-// The full chain forms the FVG at bar 16 ([139,141]); a later bar closes through
-// the far side (143 > 141). The FVG must not be tradeable: the setup expires and
-// no entry is emitted.
+// The full chain forms the FVG at bar 16 ([139,141]); a later bar closes BELOW
+// the FVG bottom (136 < 139) — a bullish breakdown. The FVG must not be
+// tradeable: the setup expires and no entry is emitted. (A close ABOVE the top
+// is continuation and must NOT mitigate — see TestExpiry's above-price bars.)
 // ---------------------------------------------------------------------------
 void TestFvgMitigated()
 {
@@ -1000,7 +1108,7 @@ void TestFvgMitigated()
    ArrayResize(mit, 18);
    for (int k = 0; k < 18; k++)
       mit[k] = base[k];
-   SetBar(mit[17], 141.0, 145.0, 140.0, 143.0);   // close through the FVG top (141)
+   SetBar(mit[17], 140.0, 141.0, 135.0, 136.0);   // close below the FVG bottom (139)
    StampBars(mit, 18, t0, 300);
 
    Bar m15[];
@@ -1015,7 +1123,7 @@ void TestFvgMitigated()
 
    if (s.state != SS_EXPIRED)
    {
-      Fail("a close through the FVG must kill the setup; got " + StateName(s.state));
+      Fail("a close below the FVG bottom must kill the setup; got " + StateName(s.state));
       EndTest();
       return;
    }
@@ -1038,10 +1146,12 @@ void TestFvgMitigated()
 // ---------------------------------------------------------------------------
 // TestExpiry
 //
-// The FVG forms at bar 16. Bars 17-20 trade into the zone but never close a
-// confirming entry inside it, so no entry trigger occurs. With
-// maxExpiryBars=3 the age passes the window at bar 20 -> Expired. The control
-// (maxExpiryBars=5) is still live at age 4 and must not expire or enter.
+// The FVG forms at bar 16 ([139,141]). Bars 17-20 stay ABOVE the FVG (low > 141):
+// no touch, no breakdown (close > the running low), no mitigation (the corrected
+// invalidation is a close BELOW fvgBottom, not above the top), and no entry. So
+// the only exit is the age clock. With maxExpiryBars=3 the age passes the window
+// at bar 20 (age 4) -> Expired. The control (maxExpiryBars=5) is still live at
+// age 4 and must remain FVG, with no entry.
 // ---------------------------------------------------------------------------
 void TestExpiry()
 {
@@ -1056,10 +1166,10 @@ void TestExpiry()
    ArrayResize(exp, 21);
    for (int k = 0; k < 18; k++)
       exp[k] = base[k];
-   SetBar(exp[17], 156.0, 157.0, 137.0, 138.0);  // touch, close below zone, no confirm
-   SetBar(exp[18], 137.0, 138.0, 136.0, 137.0);
-   SetBar(exp[19], 137.0, 137.5, 135.0, 136.0);
-   SetBar(exp[20], 136.0, 136.5, 134.0, 135.0);  // age 4 > maxExpiryBars=3
+   SetBar(exp[17], 156.0, 158.0, 150.0, 157.0);  // above FVG top (141): no touch/break/entry
+   SetBar(exp[18], 157.0, 160.0, 152.0, 159.0);
+   SetBar(exp[19], 159.0, 162.0, 154.0, 161.0);
+   SetBar(exp[20], 161.0, 164.0, 156.0, 163.0);  // age 4 > maxExpiryBars=3
    StampBars(exp, 21, t0, 300);
 
    Bar m15[];
@@ -1091,7 +1201,8 @@ void TestExpiry()
       return;
    }
 
-   // Control: the same series with maxExpiryBars=5 is still live at age 4.
+   // Control: the same series with maxExpiryBars=5 is still live at age 4 and,
+   // with no touch, must remain in Fvg (not RetestPending, not Expired).
    POI poi5 = TestPOI();
    Config cfg5 = TestCfg(5);
    GateLog log5;
@@ -1106,9 +1217,15 @@ void TestExpiry()
       EndTest();
       return;
    }
+   if (s5.state != SS_FVG)
+   {
+      Fail("control: with no touch the setup should remain FVG at age 4; got " + StateName(s5.state));
+      EndTest();
+      return;
+   }
    if (s5.entryTaken || CountGate(log5, "Retest", "Entry") > 0)
    {
-      Fail("a non-confirming retest must not enter");
+      Fail("an above-FVG series must not enter");
       EndTest();
       return;
    }
@@ -1301,6 +1418,201 @@ void TestEntrySequence()
 }
 
 // ---------------------------------------------------------------------------
+// TestFvgStageRunningLow
+//
+// (a) The FVG/retest stage must keep updating the running extremes: a lower low
+//     AFTER the FVG extends s.pullbackLow and the entry SL must use it (the stop
+//     covers sweepBar..retestBar, not just the sweep low). FVG at 16; bar 17
+//     wicks to 95 (below the 99 sweep low) but closes 145 (above the FVG, so no
+//     mitigation/breakdown); bar 18 enters on a bullish close in the zone.
+// (b) A close below the running low in the FVG/retest stage expires the M5 stage
+//     (design 5.2), logged once as Lifecycle/Breakdown (the stricter test vs the
+//     FVG near-side mitigation), with no entry.
+// ---------------------------------------------------------------------------
+void TestFvgStageRunningLow()
+{
+   BeginTest("TestFvgStageRunningLow");
+
+   const datetime t0 = D'2026.01.05 00:00';
+
+   Bar base[];
+   BuildFullChain(base);
+
+   // (a) lower-low wick after the FVG, then an entry.
+   Bar a[];
+   ArrayResize(a, 19);
+   for (int k = 0; k < 17; k++)
+      a[k] = base[k];
+   SetBar(a[17], 140.0, 150.0,  95.0, 145.0);   // wick to 95, close 145 (above FVG)
+   SetBar(a[18], 138.0, 141.0, 137.0, 140.0);   // bullish close in zone -> entry
+   StampBars(a, 19, t0, 300);
+
+   Bar m15[];
+   POI poi = TestPOI();
+   Config cfg = TestCfg(100);
+   GateLog log;
+   ArrayResize(log.recs, 0);
+   Setup s;
+   InitSetup(s);
+   RunBars(s, a, m15, poi, cfg, log);
+
+   if (!s.lastDecision.valid || s.lastDecision.barIndex != 18)
+   {
+      Fail("(a) expected an entry at bar 18; valid="
+           + (s.lastDecision.valid ? "true" : "false")
+           + " barIndex=" + IntegerToString(s.lastDecision.barIndex));
+      EndTest();
+      return;
+   }
+   if (MathAbs(s.pullbackLow - 95.0) > 1e-9)
+   {
+      Fail("(a) s.pullbackLow should be the post-FVG low 95, got "
+           + DoubleToString(s.pullbackLow, 5));
+      EndTest();
+      return;
+   }
+   double expected = 95.0 - cfg.pullbackLowBufferPoints;
+   if (MathAbs(s.lastDecision.pullbackLow - expected) > 1e-9)
+   {
+      Fail("(a) entry pullbackLow should use the updated low 95 - buffer = "
+           + DoubleToString(expected, 5) + ", got "
+           + DoubleToString(s.lastDecision.pullbackLow, 5));
+      EndTest();
+      return;
+   }
+
+   // (b) close below the running low expires the M5 stage.
+   Bar b2[];
+   ArrayResize(b2, 18);
+   for (int k = 0; k < 17; k++)
+      b2[k] = base[k];
+   SetBar(b2[17], 100.0, 101.0, 96.0, 98.0);   // close 98 < running low 99
+   StampBars(b2, 18, t0, 300);
+
+   Setup s2;
+   InitSetup(s2);
+   GateLog log2;
+   ArrayResize(log2.recs, 0);
+   RunBars(s2, b2, m15, poi, cfg, log2);
+
+   if (s2.state != SS_EXPIRED)
+   {
+      Fail("(b) a close below the running low must expire the setup; got "
+           + StateName(s2.state));
+      EndTest();
+      return;
+   }
+   if (CountGate(log2, "Lifecycle", "Breakdown") < 1)
+   {
+      Fail("(b) expected a Lifecycle/Breakdown record (close below running low)");
+      EndTest();
+      return;
+   }
+   if (s2.entryTaken || CountGate(log2, "Retest", "Entry") > 0)
+   {
+      Fail("(b) a broken setup must not enter");
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// TestM15Invalidation
+//
+// Uses the CURRENT derivation: the most recent confirmed swing low at or before
+// poi.bornBar. A non-empty M15 whose newest bar closes below that derived level
+// must set m15Dead, block every M5 transition (no setup, no entry), and log an
+// M15/SwingLow record. A control with the newest close above the level stays
+// live and the full chain still enters.
+// ---------------------------------------------------------------------------
+void TestM15Invalidation()
+{
+   BeginTest("TestM15Invalidation");
+
+   const datetime t0 = D'2026.01.05 00:00';
+
+   // M15: confirmed swing low at bar 3 (190). Newest bar closes 185 (<190) -> dead;
+   // the control closes 205 (>190) -> alive.
+   Bar m15dead[];
+   ArrayResize(m15dead, 10);
+   for (int k = 0; k < 10; k++)
+      SetBar(m15dead[k], 200.0, 200.0, 200.0, 200.0);
+   SetBar(m15dead[3], 200.0, 200.0, 190.0, 200.0);   // swing low 190
+   SetBar(m15dead[9], 190.0, 190.0, 185.0, 185.0);   // newest close 185 < 190 -> dead
+   StampBars(m15dead, 10, t0, 900);
+
+   Bar m15live[];
+   ArrayResize(m15live, 10);
+   for (int k = 0; k < 10; k++)
+      SetBar(m15live[k], 200.0, 200.0, 200.0, 200.0);
+   SetBar(m15live[3], 200.0, 200.0, 190.0, 200.0);
+   SetBar(m15live[9], 200.0, 205.0, 200.0, 205.0);   // newest close 205 > 190 -> alive
+   StampBars(m15live, 10, t0, 900);
+
+   Bar full[];
+   BuildFullChain(full);
+
+   POI deadPoi = TestPOI();
+   deadPoi.bornBar = 8;   // POI formed before the breach
+   POI livePoi = TestPOI();
+   livePoi.bornBar = 8;
+
+   Config cfg = TestCfg(100);
+
+   // Dead M15: no M5 transitions, no entry, m15Dead set, M15/SwingLow logged.
+   GateLog log;
+   ArrayResize(log.recs, 0);
+   Setup s;
+   InitSetup(s);
+   RunBars(s, full, m15dead, deadPoi, cfg, log);
+
+   if (!s.m15Dead)
+   {
+      Fail("dead M15 should set m15Dead");
+      EndTest();
+      return;
+   }
+   if (s.state != SS_IDLE)
+   {
+      Fail("dead M15 must prevent any M5 setup/transition; got state " + StateName(s.state));
+      EndTest();
+      return;
+   }
+   if (CountGate(log, "M15", "SwingLow") < 1)
+   {
+      Fail("expected an M15/SwingLow gate record");
+      EndTest();
+      return;
+   }
+   if (s.entryTaken || CountGate(log, "Retest", "Entry") > 0)
+   {
+      Fail("a dead M15 must not enter");
+      EndTest();
+      return;
+   }
+
+   // Live M15 control: the same chain still enters and is not dead.
+   GateLog log2;
+   ArrayResize(log2.recs, 0);
+   Setup s2;
+   InitSetup(s2);
+   RunBars(s2, full, m15live, livePoi, cfg, log2);
+
+   if (!s2.entryTaken || s2.m15Dead)
+   {
+      Fail("live M15 control should enter and not be dead (entryTaken="
+           + (s2.entryTaken ? "true" : "false")
+           + ", m15Dead=" + (s2.m15Dead ? "true" : "false") + ")");
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
 // Summary.
 // ---------------------------------------------------------------------------
 bool RunAll()
@@ -1318,6 +1630,7 @@ bool RunAll()
 
    TestPOIFVG();
    TestPullbackInvalidation();
+   TestPOIMitigation();
 
    TestSweepRequiresReclaim();
    TestMSSNeedsDisplacement();
@@ -1325,6 +1638,8 @@ bool RunAll()
    TestExpiry();
    TestStopoutSpendsSetup();
    TestEntrySequence();
+   TestFvgStageRunningLow();
+   TestM15Invalidation();
 
    int passed = 0;
    for (int i = 0; i < g_n; i++)

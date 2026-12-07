@@ -140,13 +140,16 @@ void DetectPOIs(const Bar &bars[], POI &out[])
    }
 
    // Mark mitigation: scan forward from each POI's bornBar; if a later candle's BODY
-   // closes through the far side, the POI is mitigated.
+   // closes through the POI's near side, the POI is invalidated. A bullish POI
+   // (FVG/OB) is broken by a close BELOW its bottom; a bearish POI by a close
+   // ABOVE its top. A close beyond the far/up side is continuation, not
+   // invalidation (that was the old inversion).
    for (int k = 0; k < count; k++)
    {
-      double farSide = out[k].bullish ? out[k].top : out[k].bottom;
       for (int j = out[k].bornBar + 1; j < n; j++)
       {
-         bool throughFar = out[k].bullish ? (bars[j].c > farSide) : (bars[j].c < farSide);
+         bool throughFar = out[k].bullish ? (bars[j].c < out[k].bottom)
+                                         : (bars[j].c > out[k].top);
          if (throughFar)
          {
             out[k].mitigated = true;

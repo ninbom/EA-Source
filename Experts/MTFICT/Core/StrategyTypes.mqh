@@ -209,6 +209,8 @@ struct GateRecord
    double  threshold;  // threshold compared against
    bool    passed;     // pass/fail
    string  detail;     // human-readable values behind the numbers
+   datetime time;      // bar open time the gate was evaluated on (design 5.1)
+   string  timeframe;  // e.g. "M5" (design 5.1)
 };
 
 struct GateLog
@@ -217,14 +219,17 @@ struct GateLog
 };
 
 void GateLogAdd(GateLog &log, const string stage, const string gate, double value,
-                double threshold, bool passed, const string detail)
+                double threshold, bool passed, const string detail,
+                const string timeframe = "", datetime time = 0)
 {
    int n = ArraySize(log.recs);
    ArrayResize(log.recs, n + 1);
-   log.recs[n].stage    = stage;
-   log.recs[n].gate     = gate;
-   log.recs[n].value    = value;
+   log.recs[n].stage     = stage;
+   log.recs[n].gate      = gate;
+   log.recs[n].value     = value;
    log.recs[n].threshold = threshold;
-   log.recs[n].passed   = passed;
-   log.recs[n].detail   = detail;
+   log.recs[n].passed    = passed;
+   log.recs[n].detail    = detail;
+   log.recs[n].timeframe = timeframe;
+   log.recs[n].time      = time;
 }

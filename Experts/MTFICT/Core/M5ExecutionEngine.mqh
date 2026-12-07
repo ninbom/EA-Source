@@ -8,15 +8,28 @@
 //   Mss --(bullish 3-candle FVG >= minFvgPoints, above the pullback low, not mitigated)--> Fvg
 //   Fvg --(price returns into the FVG; a bullish close inside the zone)--> entry intent
 //
+// FVG invalidation (corrected): the retest is FROM ABOVE, so a bullish FVG is
+// broken by a close BELOW its bottom (near side), not by a close above its top
+// (that is continuation). The short path mirrors: close ABOVE the top breaks it.
+//
 // Lifecycle (design 5.2):
-//   * M5 close beyond the running extreme kills the M5 stage -> Expired.
+//   * M5 close beyond the running extreme kills the M5 stage -> Expired, in every
+//     active stage (Pullback, Swept, Mss, Fvg, RetestPending). The running extremes
+//     are updated every bar, so the entry stop covers sweepBar..retestBar.
 //   * M15 close beyond the defining swing kills the M15 stage: the engine sets
-//     Setup.m15Dead and the CALLER resets the Setup to Idle.
-//   * No retest within maxExpiryBars of the FVG -> Expired.
-//   * A close through the far side of the FVG mitigates it -> Expired.
+//     Setup.m15Dead and the CALLER resets the Setup to Idle. With no M15 series the
+//     gate is NOT evaluated (fail-open) and that skip is logged explicitly on every
+//     bar; T7 must pass the M15 series (and, ideally, the defining swing index).
+//   * No entry trigger (retest + confirming close) within maxExpiryBars of the FVG
+//     -> Expired. A bare touch does not stop the clock.
 //   * Spent (position open or stopped out) -> Evaluate does nothing. No re-entry
 //     on the same POI. The caller owns the spent flag (MarkSetupSpent).
 //   * An entry is emitted at most once per Setup (entryTaken latch).
+//
+// Logging (design 5.1 / plan Global Constraint): every gate evaluated every bar is
+// appended to the GateLog with its measured value, threshold, pass/fail, detail,
+// bar time and timeframe ("M5"). Fail/no-trade paths are logged too, not only
+// transitions. T7 Diagnostics owns CSV/formatting; the engine supplies the values.
 //
 // Pure functions over passed-in data. No broker, no account, no terminal calls.
 // Only closed bars are read: m5[last] is the new closed bar, and the swing/ATR
@@ -26,13 +39,26 @@
 //   * array reference parameters: `const Bar &m5[]` (amp BEFORE the name).
 //   * no enum class; SetupState is a plain enum.
 //   * structs carry no member functions here; Evaluate and helpers are free.
+//   * this file includes POIEngine.mqh because it consumes the POI type, so it can
+//     be compiled/included standalone (no include-order dependency on the caller).
 
 #include "StrategyTypes.mqh"
 #include "SwingDetector.mqh"
+#include "POIEngine.mqh"
 
 // Swing confirmation window for the M5 swing highs/lows the MSS references.
 // Mirrors SwingDetector's default (2 bars each side, strict fractal).
 #define M5_PIVOT_BARS 2
+
+// ---------------------------------------------------------------------------
+// Gate recorder for this engine: attaches the timeframe and the current closed
+// bar's open time to every record (design 5.1). All engine logs go through here.
+// ---------------------------------------------------------------------------
+void LG(GateLog &log, const string stage, const string gate, double value,
+        double threshold, bool passed, const string detail, const Bar &b)
+{
+   GateLogAdd(log, stage, gate, value, threshold, passed, detail, "M5", b.t);
+}
 
 // ---------------------------------------------------------------------------
 // ATR (Wilder) over bars[0..i] inclusive. Returns 0.0 when there are not enough
@@ -101,6 +127,7 @@ bool MostRecentSwingLowAfter(const Bar &bars[], int fromIdx, double &price, int 
 // Most recent confirmed swing low (long) / high (short) in m15 at or before the
 // POI's bornBar. Falls back to the POI edge when no confirming swing exists, so
 // there is always a level the M15 stage can be invalidated against.
+// (Refinement: T7 should pass the actual defining swing index; see the report.)
 bool DefiningM15Level(const Bar &m15[], const POI &poi, int dir, double &level)
 {
    level = 0.0;
@@ -141,54 +168,66 @@ bool M15StageDead(const Bar &m15[], const POI &poi, int dir, double &level)
 {
    int n = ArraySize(m15);
    if (n <= 0)
-      return false;   // no M15 data: cannot invalidate
+      return false;   // no M15 data: cannot invalidate (logged explicitly by Evaluate)
    if (!DefiningM15Level(m15, poi, dir, level))
       return false;
    return (dir > 0) ? (m15[n - 1].c < level) : (m15[n - 1].c > level);
 }
 
 // ---------------------------------------------------------------------------
-// MSS: close beyond the most recent swing high/low formed after the sweep bar,
-// with body/close displacement >= minDisplacementAtr * ATR, in the trade direction.
-// Sets atr/disp/swingPrice/swingIdx for the gate log.
+// MSS evaluation with the components needed for the per-bar gate log.
+// Returns true when the MSS conditions hold; on failure `reason` explains which
+// condition failed. ATR is measured on the PRIOR bars (0..i-1) so the signal bar
+// cannot inflate the volatility it is compared against.
 // ---------------------------------------------------------------------------
-bool MssDisplacement(const Bar &m5[], int i, double swingPrice, int dir,
-                    const Config &cfg, double &atr, double &disp)
+bool MssEvaluate(const Bar &m5[], const Setup &s, int i, const Config &cfg,
+                double &atr, double &disp, double &swingPrice, int &swingIdx,
+                string &reason)
 {
-   // ATR is measured on the PRIOR bars (0..i-1) so the signal bar cannot
-   // inflate the volatility it is being compared against (a gap-up MSS bar
-   // would otherwise raise its own ATR and suppress its displacement).
    atr = (i >= 1) ? ATR(m5, i - 1, cfg.atrPeriod) : 0.0;
-   if (atr <= 0.0)
-      return false;
+   disp = 0.0;
+   swingPrice = 0.0;
+   swingIdx = -1;
 
-   if (dir > 0)
-   {
-      disp = m5[i].c - swingPrice;
-      return (m5[i].c > m5[i].o) && (disp >= cfg.minDisplacementAtr * atr);
-   }
-   disp = swingPrice - m5[i].c;
-   return (m5[i].c < m5[i].o) && (disp >= cfg.minDisplacementAtr * atr);
-}
-
-bool MssCondition(const Bar &m5[], const Setup &s, int i, const Config &cfg,
-                  double &atr, double &disp, double &swingPrice, int &swingIdx)
-{
    if (s.dir > 0)
    {
       if (!MostRecentSwingHighAfter(m5, s.sweepBar, swingPrice, swingIdx))
-         return false;
+      { reason = "no confirmed swing high after the sweep bar"; return false; }
       if (swingPrice <= s.sweepLevel)
-         return false;
+      { reason = "swing high not above the swept level"; return false; }
    }
    else
    {
       if (!MostRecentSwingLowAfter(m5, s.sweepBar, swingPrice, swingIdx))
-         return false;
+      { reason = "no confirmed swing low after the sweep bar"; return false; }
       if (swingPrice >= s.sweepLevel)
-         return false;
+      { reason = "swing low not below the swept level"; return false; }
    }
-   return MssDisplacement(m5, i, swingPrice, s.dir, cfg, atr, disp);
+
+   if (atr <= 0.0)
+   { reason = "ATR unavailable (not enough prior bars)"; return false; }
+
+   if (s.dir > 0)
+   {
+      disp = m5[i].c - swingPrice;
+      if (!(m5[i].c > m5[i].o)) { reason = "signal bar is not bullish"; return false; }
+   }
+   else
+   {
+      disp = swingPrice - m5[i].c;
+      if (!(m5[i].c < m5[i].o)) { reason = "signal bar is not bearish"; return false; }
+   }
+
+   double required = cfg.minDisplacementAtr * atr;
+   if (disp < required)
+   {
+      reason = StringFormat("displacement %.5f < required %.5f (%.2f x ATR)",
+                            disp, required, cfg.minDisplacementAtr);
+      return false;
+   }
+
+   reason = "displacement confirmed";
+   return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -231,9 +270,45 @@ bool FormsFVG(const Bar &m5[], int i, const Setup &s, const Config &cfg,
    return true;
 }
 
+// Attempted FVG size + why it did not form (for the per-bar fail log).
+void FvgFailInfo(const Bar &m5[], int i, const Setup &s, const Config &cfg,
+                double &size, string &why)
+{
+   size = 0.0;
+   if (i < 2 || i < s.mssBar)
+   { why = "3-candle window not available yet / before MSS"; return; }
+
+   if (s.dir > 0)
+   {
+      double aHigh = m5[i - 2].h;
+      double cLow  = m5[i].l;
+      if (cLow <= aHigh)
+      { why = "no bullish gap in the 3-candle window"; return; }
+      size = cLow - aHigh;
+      if (size < cfg.minFvgPoints)
+      { why = "gap smaller than minFvgPoints"; return; }
+      if (aHigh <= s.pullbackLow)
+      { why = "gap not above the pullback low"; return; }
+      why = "not formed";
+      return;
+   }
+
+   double aLow  = m5[i - 2].l;
+   double cHigh = m5[i].h;
+   if (cHigh >= aLow)
+   { why = "no bearish gap in the 3-candle window"; return; }
+   size = aLow - cHigh;
+   if (size < cfg.minFvgPoints)
+   { why = "gap smaller than minFvgPoints"; return; }
+   if (aLow >= s.runningHigh)
+   { why = "gap not below the pullback high"; return; }
+   why = "not formed";
+}
+
 // ---------------------------------------------------------------------------
 // Update the running extremes with bar b and report whether the M5 breakdown
 // invalidation fired: a close beyond the running extreme BEFORE this bar.
+// Logs the fail with the current bar's time.
 // ---------------------------------------------------------------------------
 bool UpdateRunAndCheck(Setup &s, const Bar &b, int i, GateLog &log, const string stage)
 {
@@ -246,22 +321,23 @@ bool UpdateRunAndCheck(Setup &s, const Bar &b, int i, GateLog &log, const string
    bool broken = (i > s.sweepBar) &&
                  ((s.dir > 0 && b.c < priorLow) || (s.dir < 0 && b.c > priorHigh));
    if (broken)
-   {
-      GateLogAdd(log, stage, "Breakdown", b.c, (s.dir > 0 ? priorLow : priorHigh), false,
-                 "M5 closed beyond the running extreme; M5 stage killed");
-   }
+      LG(log, stage, "Breakdown", b.c, (s.dir > 0 ? priorLow : priorHigh), false,
+         "M5 closed beyond the running extreme; M5 stage killed", b);
    return broken;
 }
 
 // ---------------------------------------------------------------------------
-// Emit the entry intent onto the Setup and log it. The caller consumes
-// s.lastDecision after Evaluate returns and then owns the position/spent flag.
+// Emit the entry intent onto the Setup and log it. `pullbackLow` is the running
+// low AFTER the current bar, so the stop covers sweepBar..retestBar inclusive.
+// The caller consumes s.lastDecision after Evaluate returns and then owns the
+// position/spent flag.
 // ---------------------------------------------------------------------------
-void EmitEntry(Setup &s, const Bar &b, int i, const Config &cfg, GateLog &log)
+void EmitEntry(Setup &s, const Bar &b, int i, const Config &cfg, GateLog &log,
+               double pullbackLow)
 {
    Decision d;
    d.dir          = (s.dir > 0) ? DIR_BUY : DIR_SELL;
-   d.pullbackLow  = s.pullbackLow - cfg.pullbackLowBufferPoints;
+   d.pullbackLow  = pullbackLow - cfg.pullbackLowBufferPoints;
    d.swingLevel   = s.swingLevel;
    d.slPrice      = (s.dir > 0) ? d.pullbackLow
                                : (s.runningHigh + cfg.pullbackLowBufferPoints);
@@ -270,17 +346,18 @@ void EmitEntry(Setup &s, const Bar &b, int i, const Config &cfg, GateLog &log)
    d.valid        = true;
    s.lastDecision = d;
 
-   GateLogAdd(log, "Retest", "Entry", b.c, 0.0, true,
-              StringFormat("entry %s close=%.5f pullbackLow=%.5f sl=%.5f swing=%.5f bar=%d time=%s",
-                           DirToString(d.dir), b.c, d.pullbackLow, d.slPrice, d.swingLevel,
-                           i, TimeToString(b.t, TIME_DATE | TIME_MINUTES)));
+   LG(log, "Retest", "Entry", b.c, 0.0, true,
+      StringFormat("entry %s close=%.5f pullbackLow=%.5f sl=%.5f swing=%.5f bar=%d time=%s",
+                   DirToString(d.dir), b.c, d.pullbackLow, d.slPrice, d.swingLevel,
+                   i, TimeToString(b.t, TIME_DATE | TIME_MINUTES)), b);
 }
 
 // ---------------------------------------------------------------------------
 // Evaluate — call once per new closed M5 bar. m5[last] must be the new closed
-// bar; m15 is the M15 closed series (may be empty, in which case the M15
-// invalidation check is skipped). poi is the active M15 POI. cfg is the chain
-// config. log accumulates gate records.
+// bar; m15 is the M15 closed series (if empty, the M15 invalidation gate is
+// skipped and that skip is logged explicitly — fail-open until T7 passes the
+// series). poi is the active M15 POI. cfg is the chain config. log accumulates
+// gate records, each with value/threshold/pass/detail/bar time/timeframe.
 //
 // On a confirmed retest, s.lastDecision.valid is true and s.entryTaken is set;
 // the caller acts on the intent and owns the spent/position transition.
@@ -298,8 +375,8 @@ void Evaluate(Setup &s, const Bar &m5[], const Bar &m15[], const POI &poi,
    // Spent (position open or POI stopped out): do nothing (design 5.2).
    if (s.spent || s.state == SS_SPENT)
    {
-      GateLogAdd(log, "Lifecycle", "Spent", 0.0, 0.0, false,
-                 "setup spent (position open / stopped out); no entry");
+      LG(log, "Lifecycle", "Spent", 0.0, 0.0, false,
+         "setup spent (position open / stopped out); no entry", b);
       return;
    }
 
@@ -307,16 +384,23 @@ void Evaluate(Setup &s, const Bar &m5[], const Bar &m15[], const POI &poi,
    // position/spent transition; do not re-emit. Resetting to Idle re-arms it.
    if (s.entryTaken && s.state != SS_IDLE)
    {
-      GateLogAdd(log, "Lifecycle", "EntryTaken", 0.0, 0.0, false,
-                 "entry already emitted; setup consumed (caller owns spent/position)");
+      LG(log, "Lifecycle", "EntryTaken", 0.0, 0.0, false,
+         "entry already emitted; setup consumed (caller owns spent/position)", b);
       return;
    }
 
    int dir = (s.state == SS_IDLE || s.dir == 0) ? (poi.bullish ? 1 : -1) : s.dir;
 
-   // M15 stage invalidation (design 5.2): the engine marks the stage
-   // dead; the CALLER resets the Setup to Idle. Until then no M5 transitions.
-   if (ArraySize(m15) > 0)
+   // M15 stage invalidation (design 5.2): the engine marks the stage dead; the
+   // CALLER resets the Setup to Idle. Until then no M5 transitions.
+   if (ArraySize(m15) == 0)
+   {
+      // Fail-open, but explicit: no M15 series means the gate cannot run.
+      LG(log, "M15", "Data", 0.0, 0.0, false,
+         "no M15 series; M15 invalidation NOT evaluated (fail-open) — T7 must pass "
+         "the M15 series and, ideally, the defining swing index", b);
+   }
+   else
    {
       double m15Level = 0.0;
       if (M15StageDead(m15, poi, dir, m15Level))
@@ -324,16 +408,14 @@ void Evaluate(Setup &s, const Bar &m5[], const Bar &m15[], const POI &poi,
          if (!s.m15Dead)
          {
             s.m15Dead = true;
-            GateLogAdd(log, "M15", "SwingLow", m15[ArraySize(m15) - 1].c, m15Level, false,
-                       "M15 closed beyond the defining level; caller must reset the setup to Idle");
+            LG(log, "M15", "SwingLow", m15[ArraySize(m15) - 1].c, m15Level, false,
+               "M15 closed beyond the defining level; caller must reset the setup to Idle", b);
          }
          return;
       }
       if (s.state != SS_IDLE && !s.m15Dead)
-      {
-         GateLogAdd(log, "M15", "SwingLow", m15[ArraySize(m15) - 1].c, m15Level, true,
-                    "M15 holding above the defining level");
-      }
+         LG(log, "M15", "SwingLow", m15[ArraySize(m15) - 1].c, m15Level, true,
+            "M15 holding beyond the defining level", b);
    }
 
    // --- Idle: start a pullback on a touch of the POI zone. ---
@@ -341,17 +423,17 @@ void Evaluate(Setup &s, const Bar &m5[], const Bar &m15[], const POI &poi,
    {
       if (poi.mitigated)
       {
-         GateLogAdd(log, "Setup", "POIMitigated", 0.0, 0.0, false,
-                    "active POI is mitigated; no new setup");
+         LG(log, "Setup", "POIMitigated", 0.0, 0.0, false,
+            "active POI is mitigated; no new setup", b);
          return;
       }
 
       bool touch = (dir > 0) ? (b.l <= poi.top) : (b.h >= poi.bottom);
       if (!touch)
       {
-         GateLogAdd(log, "Setup", "NoTouch", (dir > 0 ? b.l : b.h),
-                    (dir > 0 ? poi.top : poi.bottom), false,
-                    "price has not reached the POI zone");
+         LG(log, "Setup", "NoTouch", (dir > 0 ? b.l : b.h),
+            (dir > 0 ? poi.top : poi.bottom), false,
+            "price has not reached the POI zone", b);
          return;
       }
 
@@ -376,8 +458,8 @@ void Evaluate(Setup &s, const Bar &m5[], const Bar &m15[], const POI &poi,
       s.lastDecision.valid = false;
       s.lastDecision.dir   = DIR_NONE;
 
-      GateLogAdd(log, "Setup", "Start", (dir > 0 ? b.l : b.h), s.sweepLevel, true,
-                 "new pullback: M5 bar touched the POI zone");
+      LG(log, "Setup", "Start", (dir > 0 ? b.l : b.h), s.sweepLevel, true,
+         "new pullback: M5 bar touched the POI zone", b);
       dir = s.dir;
    }
 
@@ -394,8 +476,8 @@ void Evaluate(Setup &s, const Bar &m5[], const Bar &m15[], const POI &poi,
          s.sweepBar    = i;
          s.pullbackLow = b.l;
          s.runningHigh = b.h;
-         GateLogAdd(log, "Sweep", "Pierce", (dir > 0 ? b.l : b.h), s.sweepLevel, true,
-                    (dir > 0 ? "M5 low pierced the POI low" : "M5 high pierced the POI high"));
+         LG(log, "Sweep", "Pierce", (dir > 0 ? b.l : b.h), s.sweepLevel, true,
+            (dir > 0 ? "M5 low pierced the POI low" : "M5 high pierced the POI high"), b);
       }
       else if (s.pierceSeen)
       {
@@ -407,8 +489,8 @@ void Evaluate(Setup &s, const Bar &m5[], const Bar &m15[], const POI &poi,
          if (i > s.sweepBar &&
              ((dir > 0 && b.c < priorLow) || (dir < 0 && b.c > priorHigh)))
          {
-            GateLogAdd(log, "Sweep", "Breakdown", b.c, (dir > 0 ? priorLow : priorHigh), false,
-                       "M5 closed below the running low (M5 stage killed)");
+            LG(log, "Sweep", "Breakdown", b.c, (dir > 0 ? priorLow : priorHigh), false,
+               "M5 closed below the running low (M5 stage killed)", b);
             s.state = SS_EXPIRED;
          }
       }
@@ -419,20 +501,26 @@ void Evaluate(Setup &s, const Bar &m5[], const Bar &m15[], const POI &poi,
          if (reclaim)
          {
             s.state = SS_SWEPT;
-            GateLogAdd(log, "Sweep", "Reclaim", b.c, s.sweepLevel, true,
-                       "M5 closed back above the pierced level");
+            LG(log, "Sweep", "Reclaim", b.c, s.sweepLevel, true,
+               "M5 closed back above the pierced level", b);
          }
          else if (i - s.sweepBar > cfg.sweepWindow)
          {
-            GateLogAdd(log, "Sweep", "Reclaim", b.c, s.sweepLevel, false,
-                       "no reclaim within sweepWindow; setup expired");
+            LG(log, "Sweep", "Reclaim", b.c, s.sweepLevel, false,
+               "no reclaim within sweepWindow; setup expired", b);
             s.state = SS_EXPIRED;
+         }
+         else
+         {
+            // Per-bar fail/no-trade record before the window expires.
+            LG(log, "Sweep", "Reclaim", b.c, s.sweepLevel, false,
+               "no reclaim yet (within sweepWindow)", b);
          }
       }
       else if (s.state == SS_PULLBACK && !s.pierceSeen && i - s.sweepBar > cfg.sweepWindow)
       {
-         GateLogAdd(log, "Sweep", "Pierce", 0.0, s.sweepLevel, false,
-                    "no pierce within sweepWindow; setup expired");
+         LG(log, "Sweep", "Pierce", 0.0, s.sweepLevel, false,
+            "no pierce within sweepWindow; setup expired", b);
          s.state = SS_EXPIRED;
       }
    }
@@ -446,14 +534,16 @@ void Evaluate(Setup &s, const Bar &m5[], const Bar &m15[], const POI &poi,
       {
          double atr = 0.0, disp = 0.0, swingPrice = 0.0;
          int swingIdx = -1;
-         if (MssCondition(m5, s, i, cfg, atr, disp, swingPrice, swingIdx))
+         string reason;
+         bool ok = MssEvaluate(m5, s, i, cfg, atr, disp, swingPrice, swingIdx, reason);
+         LG(log, "MSS", "Displacement", disp, cfg.minDisplacementAtr * atr, ok,
+            StringFormat("swing=%.5f(idx %d) ATR=%.5f disp=%.5f required=%.5f: %s",
+                         swingPrice, swingIdx, atr, disp, cfg.minDisplacementAtr * atr, reason), b);
+         if (ok)
          {
             s.state      = SS_MSS;
             s.mssBar     = i;
             s.swingLevel = swingPrice;
-            GateLogAdd(log, "MSS", "Displacement", disp, cfg.minDisplacementAtr * atr, true,
-                       StringFormat("closed %.5f beyond swing high/low %.5f (idx %d), ATR %.5f",
-                                    b.c, swingPrice, swingIdx, atr));
          }
       }
    }
@@ -474,59 +564,91 @@ void Evaluate(Setup &s, const Bar &m5[], const Bar &m15[], const POI &poi,
             s.fvgTop      = ftop;
             s.barsSinceFvg = 0;
             s.retestBar   = -1;
-            GateLogAdd(log, "FVG", "Gap", ftop - fbottom, cfg.minFvgPoints, true,
-                       StringFormat("FVG zone [%.5f, %.5f] formed at bar %d",
-                                    fbottom, ftop, i));
+            LG(log, "FVG", "Gap", ftop - fbottom, cfg.minFvgPoints, true,
+               StringFormat("FVG zone [%.5f, %.5f] formed at bar %d",
+                            fbottom, ftop, i), b);
+         }
+         else
+         {
+            double size = 0.0;
+            string why;
+            FvgFailInfo(m5, i, s, cfg, size, why);
+            LG(log, "FVG", "Gap", size, cfg.minFvgPoints, false, why, b);
          }
       }
    }
    else if (s.state == SS_FVG || s.state == SS_RETEST_PENDING)
    {
-      // 1. Mitigation: a close through the far side of the FVG kills it.
-      if (i > s.fvgBar)
-      {
-         bool mitigated = (dir > 0) ? (b.c > s.fvgTop) : (b.c < s.fvgBottom);
-         if (mitigated)
-         {
-            GateLogAdd(log, "FVG", "Mitigated", b.c,
-                       (dir > 0 ? s.fvgTop : s.fvgBottom), false,
-                       "close through the far side of the FVG; setup expired");
-            s.state = SS_EXPIRED;
-         }
-      }
+      // Update the running extremes EVERY bar so the stop covers sweepBar..retestBar
+      // and the M5 breakdown is enforceable in this stage too.
+      double priorLow  = s.pullbackLow;
+      double priorHigh = s.runningHigh;
+      if (b.l < s.pullbackLow) s.pullbackLow = b.l;
+      if (b.h > s.runningHigh) s.runningHigh = b.h;
 
-      // 2. Expiry: no entry trigger (retest + confirming close) within
-      //    maxExpiryBars of the FVG. A bare touch/overlap does not stop the
-      //    clock; the entry must confirm inside the window.
-      if ((s.state == SS_FVG || s.state == SS_RETEST_PENDING) &&
-          (i - s.fvgBar) > cfg.maxExpiryBars)
+      bool expired = false;
+
+      // 1. M5 breakdown: a close beyond the running extreme kills the M5 stage
+      //    (design 5.2). priorLow <= fvgBottom (the FVG bottom is above the pullback
+      //    low and the running low only decreases), so this is the stricter test and
+      //    is checked first: a breakdown is logged once, not also as a mitigation.
+      if (i > s.fvgBar &&
+          ((dir > 0 && b.c < priorLow) || (dir < 0 && b.c > priorHigh)))
       {
-         GateLogAdd(log, "FVG", "Expiry", i - s.fvgBar, cfg.maxExpiryBars, false,
-                    "no entry trigger within maxExpiryBars; setup expired");
+         LG(log, "Lifecycle", "Breakdown", b.c, (dir > 0 ? priorLow : priorHigh), false,
+            "M5 closed beyond the running extreme; M5 stage killed", b);
          s.state = SS_EXPIRED;
+         expired = true;
+      }
+      // 2. FVG mitigation: a close through the FVG's NEAR side invalidates the gap.
+      //    Bullish: close below fvgBottom. Bearish: close above fvgTop. A close
+      //    beyond the far/up side is continuation, not invalidation.
+      else if (i > s.fvgBar &&
+               ((dir > 0 && b.c < s.fvgBottom) || (dir < 0 && b.c > s.fvgTop)))
+      {
+         LG(log, "FVG", "Mitigated", b.c, (dir > 0 ? s.fvgBottom : s.fvgTop), false,
+            "close through the FVG near side; setup expired", b);
+         s.state = SS_EXPIRED;
+         expired = true;
+      }
+      // 3. Expiry: no entry trigger within maxExpiryBars (unchanged semantics).
+      else if ((s.state == SS_FVG || s.state == SS_RETEST_PENDING) &&
+               (i - s.fvgBar) > cfg.maxExpiryBars)
+      {
+         LG(log, "FVG", "Expiry", i - s.fvgBar, cfg.maxExpiryBars, false,
+            "no entry trigger within maxExpiryBars; setup expired", b);
+         s.state = SS_EXPIRED;
+         expired = true;
       }
 
-      // 3. Retest touch + confirming close in the zone.
-      if (s.state == SS_FVG || s.state == SS_RETEST_PENDING)
+      // 4. Retest touch + confirming close, with a per-bar gate record.
+      if (!expired && (s.state == SS_FVG || s.state == SS_RETEST_PENDING))
       {
-         bool touch = (dir > 0) ? (b.l <= s.fvgTop) : (b.h >= s.fvgBottom);
+         bool touch  = (dir > 0) ? (b.l <= s.fvgTop) : (b.h >= s.fvgBottom);
          bool inZone = (b.c >= s.fvgBottom && b.c <= s.fvgTop);
          bool bull   = (dir > 0) ? (b.c > b.o) : (b.c < b.o);
+         bool confirm = inZone && bull;
 
          if (s.retestBar < 0 && touch)
          {
             s.retestBar = i;
             s.state     = SS_RETEST_PENDING;
-            GateLogAdd(log, "Retest", "Touch", (dir > 0 ? b.l : b.h),
-                       (dir > 0 ? s.fvgTop : s.fvgBottom), true,
-                       "price returned into the FVG");
+            LG(log, "Retest", "Touch", (dir > 0 ? b.l : b.h),
+               (dir > 0 ? s.fvgTop : s.fvgBottom), true,
+               "price returned into the FVG", b);
          }
 
-         if (s.state == SS_RETEST_PENDING && inZone && bull)
+         if (s.state == SS_RETEST_PENDING && confirm)
          {
-            s.barsSinceFvg = i - s.fvgBar;
-            EmitEntry(s, b, i, cfg, log);
+            EmitEntry(s, b, i, cfg, log, s.pullbackLow);
             s.entryTaken = true;
+         }
+         else
+         {
+            // Per-bar retest/confirm gate (fail/no-trade path), with the zone.
+            LG(log, "Retest", "Confirm", b.c, (dir > 0 ? s.fvgTop : s.fvgBottom), confirm,
+               StringFormat("close=%.5f zone=[%.5f,%.5f] touch=%d inZone=%d bullish=%d",
+                            b.c, s.fvgBottom, s.fvgTop, (int)touch, (int)inZone, (int)bull), b);
          }
       }
    }
