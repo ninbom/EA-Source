@@ -107,6 +107,28 @@ or in MetaEditor: open TestRunner.mq5 -> Strategy Tester -> Start.
 Note: orphan metatester64 PID 7540 (from the abandoned 19:24 attempt) is
 non-responsive and cannot be killed; it runs no test and writes no logs.
 
+## RUNTIME GATE — PASSED 7/7 (real output, MQL5 terminal)
+
+The script ran on chart XAUUSD,H1 (fine: pure logic, synthetic bars). Evidence:
+  MQL5\Files\TestRunner_results.txt (written 2026.12.07 20:16:01):
+    RESULT  PASSED  7/7
+    PASS  TestClosedOnly
+    PASS  TestNoFormingBarStillReturnsCount
+    PASS  TestNotEnoughBars
+    PASS  TestBoundaryAtExactClose
+    PASS  TestSwings
+    PASS  TestBiasHHHL
+    PASS  TestBiasAgrees
+Terminal log: "script TestRunner (XAUUSD,H1) loaded successfully" then
+"removed" (normal for a one-shot script; the suite runs in OnStart).
+NOTE: it ran as a SCRIPT (one-shot). As an EA it would run OnInit/OnStart and
+stay resident; for this pure test the script mode is the correct/cleanest way
+to execute OnStart once. The results-file addition was what made the outcome
+machine-readable without the log/UI.
+
+=> Tasks 1-2 are DONE: MQL5 compile 0/0 AND runtime 7/7 PASS in the real
+   terminal with the real account.
+
 ## 2-agent tester run (user added MetaTester agents) — agents up, NO TEST DISPATCHED
 
 User added 2 agents. Verified via OS/log evidence (not agent reports):
