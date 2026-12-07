@@ -88,3 +88,143 @@ ENUM_DIR OppositeDir(ENUM_DIR d)
    if (d == DIR_SELL) return DIR_BUY;
    return DIR_NONE;
 }
+
+// ---------------------------------------------------------------------------
+// Config — Task 4 M5 execution-chain configuration.
+//
+// All distance fields are PRICE UNITS, not integer points: the EA converts its
+// "points" inputs (points * SymbolInfoDouble(_Symbol, SYMBOL_POINT)) when it
+// builds this struct, because the pure core receives no symbol/props object.
+// The sweep/expiry windows and atrPeriod are counts/bars.
+// ---------------------------------------------------------------------------
+struct Config
+{
+   int    sweepWindow;            // max M5 bars from the pierce/touch to a reclaim (sweep stage)
+   double minDisplacementAtr;     // MSS close displacement vs ATR multiple
+   double minFvgPoints;           // minimum bullish/bearish FVG size (price units)
+   int    maxExpiryBars;          // max M5 bars from the FVG to a retest
+   double pullbackLowBufferPoints;// stop buffer below the pullback low / above the pullback high (price)
+   int    atrPeriod;              // ATR period used by the MSS displacement (default 14)
+};
+
+// Defaults for the pure core. The EA exposes these as inputs; 14 is the ATR14 the
+// interface references, the rest are conservative v1 starting points.
+Config DefaultConfig()
+{
+   Config c;
+   c.sweepWindow             = 20;
+   c.minDisplacementAtr      = 1.0;
+   c.minFvgPoints            = 0.0;
+   c.maxExpiryBars           = 48;
+   c.pullbackLowBufferPoints = 0.0;
+   c.atrPeriod               = 14;
+   return c;
+}
+
+// ---------------------------------------------------------------------------
+// SetupState — M5 execution lifecycle (design 5.2).
+//
+// Plain enum (MQL5 has no enum class). SS_* member names avoid global-namespace
+// collisions; the type name is SetupState as the brief requires.
+// ---------------------------------------------------------------------------
+enum SetupState
+{
+   SS_IDLE            = 0,   // no live setup
+   SS_PULLBACK        = 1,   // POI touched, sweeping for a reclaim
+   SS_SWEPT           = 2,   // reclaimed the level; waiting for the MSS
+   SS_MSS             = 3,   // momentum shift with displacement confirmed
+   SS_FVG             = 4,   // impulse FVG formed; waiting for a retest
+   SS_RETEST_PENDING  = 5,   // price returned to the FVG; waiting for a confirming close
+   SS_EXPIRED         = 6,   // terminal failure (breakdown / no reclaim / no retest / mitigated)
+   SS_SPENT           = 7    // terminal: position open or stopped out; no re-entry on this POI
+};
+
+// ---------------------------------------------------------------------------
+// Decision — the entry intent produced by a confirmed FVG retest.
+//
+// The engine has no out-parameter in the brief's Evaluate signature, so the last
+// intent is carried on the Setup (s.lastDecision) and consumed by the Strategy
+// layer after Evaluate returns. valid == false means "no new entry this call".
+//
+// pullbackLow is the brief's value: the lowest low from sweepBar through the
+// retest bar minus the buffer (price units). For a SELL the protective stop is
+// the mirrored high + buffer and is carried in slPrice (T5/T7 consume slPrice).
+// ---------------------------------------------------------------------------
+struct Decision
+{
+   ENUM_DIR dir;          // DIR_BUY / DIR_SELL
+   double    pullbackLow; // lowest low [sweepBar..retestBar] - buffer (long-side reference)
+   double    swingLevel;  // MSS swing high (long) / swing low (short)
+   double    slPrice;     // protective stop: pullbackLow for BUY, pullbackHigh + buffer for SELL
+   int       barIndex;    // retest bar index in the m5 array passed to Evaluate
+   datetime  barTime;     // retest bar open time
+   bool      valid;       // true only when this is a fresh entry intent
+};
+
+// ---------------------------------------------------------------------------
+// Setup — the live M5 setup, mutated by Evaluate once per new closed M5 bar.
+//
+// The first nine fields are the brief's struct. The trailing fields are additive
+// execution-machine state the chain needs to run (sweep level, running extremes,
+// the formed FVG zone, the M15-dead memo, the entry latch and the last Decision).
+// They are required by the interface: Evaluate has no other place to keep the
+// sweep→MSS→FVG→retest progress between bars.
+// ---------------------------------------------------------------------------
+struct Setup
+{
+   // --- brief's fields ---
+   SetupState state;
+   int        dir;           // +1 long, -1 short, 0 when Idle
+   int        sweepBar;      // M5 index of the bar that pierced the POI level
+   int        mssBar;        // M5 index of the MSS bar
+   int        fvgBar;        // M5 index of the bar that formed the FVG
+   double     pullbackLow;   // running lowest low since sweepBar (raw, pre-buffer)
+   double     swingLevel;    // MSS swing high (long) / swing low (short)
+   int        barsSinceFvg;  // bars since fvgBar (0 on the forming bar)
+   bool       spent;         // POI spent: position open or stopped out; no re-entry
+
+   // --- additive execution-machine state ---
+   double     sweepLevel;    // the POI level pierced: long poi.bottom, short poi.top
+   bool       pierceSeen;    // a bar has traded beyond the sweep level
+   double     runningHigh;   // running highest high since sweepBar (short mirror)
+   double     fvgBottom;     // formed FVG near edge (long: first candle high)
+   double     fvgTop;        // formed FVG far edge (long: third candle low)
+   bool       m15Dead;       // M15 closed beyond the defining swing; caller must reset
+   bool       entryTaken;    // a retest has already confirmed; do not re-emit
+   int        retestBar;     // first bar that traded back into the FVG zone, -1 if none
+   Decision   lastDecision;  // entry intent from the most recent confirmation
+};
+
+// ---------------------------------------------------------------------------
+// GateLog — accumulator of per-gate records. One record per evaluated gate per
+// bar; "why no trade" is a first-class deliverable (design 5.1).
+// GateRecord is the per-gate entry; GateLogAdd is the recorder (MQL5 structs
+// carry no member functions in this codebase's style).
+// ---------------------------------------------------------------------------
+struct GateRecord
+{
+   string  stage;      // "Sweep","MSS","FVG","Retest","M15","Setup","Lifecycle"
+   string  gate;       // gate name, e.g. "Reclaim","Displacement","Gap","Confirm","Entry"
+   double  value;      // measured value
+   double  threshold;  // threshold compared against
+   bool    passed;     // pass/fail
+   string  detail;     // human-readable values behind the numbers
+};
+
+struct GateLog
+{
+   GateRecord recs[];
+};
+
+void GateLogAdd(GateLog &log, const string stage, const string gate, double value,
+                double threshold, bool passed, const string detail)
+{
+   int n = ArraySize(log.recs);
+   ArrayResize(log.recs, n + 1);
+   log.recs[n].stage    = stage;
+   log.recs[n].gate     = gate;
+   log.recs[n].value    = value;
+   log.recs[n].threshold = threshold;
+   log.recs[n].passed   = passed;
+   log.recs[n].detail   = detail;
+}

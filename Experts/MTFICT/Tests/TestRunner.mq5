@@ -12,6 +12,7 @@
 #include "..\Core\SwingDetector.mqh"
 #include "..\Core\BiasEngine.mqh"
 #include "..\Core\POIEngine.mqh"
+#include "..\Core\M5ExecutionEngine.mqh"
 
 // ---------------------------------------------------------------------------
 // Test harness
@@ -719,6 +720,587 @@ void TestPullbackInvalidation()
 }
 
 // ---------------------------------------------------------------------------
+// Task 4 — M5 execution state machine: shared test helpers.
+//
+// The engine is called once per new closed M5 bar; FeedPrefix therefore feeds
+// an expanding prefix (oldest..newest) so the tests also prove no look-ahead:
+// the engine never sees bars after the current one. The M15 series is empty in
+// these tests, which isolates the M5 chain (the M15-invalidation path is not one
+// of the six gated behaviours and is covered by the same core).
+// ---------------------------------------------------------------------------
+
+void SetBar(Bar &b, double o, double h, double l, double c)
+{
+   b.o = o; b.h = h; b.l = l; b.c = c;
+}
+
+void StampBars(Bar &bars[], int n, datetime t0, int step)
+{
+   for (int k = 0; k < n; k++)
+      bars[k].t = t0 + k * step;
+}
+
+void FeedPrefix(Setup &s, const Bar &src[], int upto, const Bar &m15[],
+                const POI &poi, const Config &cfg, GateLog &log)
+{
+   Bar prefix[];
+   ArrayResize(prefix, upto + 1);
+   for (int k = 0; k <= upto; k++)
+      prefix[k] = src[k];
+   Evaluate(s, prefix, m15, poi, cfg, log);
+}
+
+void RunBars(Setup &s, const Bar &src[], const Bar &m15[],
+             const POI &poi, const Config &cfg, GateLog &log)
+{
+   for (int k = 0; k < ArraySize(src); k++)
+      FeedPrefix(s, src, k, m15, poi, cfg, log);
+}
+
+Config TestCfg(int maxExpiryBars)
+{
+   Config c;
+   c.sweepWindow = 100;
+   c.minDisplacementAtr = 1.0;
+   c.minFvgPoints = 0.0;
+   c.maxExpiryBars = maxExpiryBars;
+   c.pullbackLowBufferPoints = 0.25;
+   c.atrPeriod = 5;
+   return c;
+}
+
+POI TestPOI()
+{
+   POI p;
+   p.bullish = true;
+   p.kind = POI_FVG;
+   p.top = 101.0;
+   p.bottom = 100.0;
+   p.bornBar = 0;
+   p.mitigated = false;
+   return p;
+}
+
+int CountGate(const GateLog &log, const string stage, const string gate)
+{
+   int c = 0;
+   for (int i = 0; i < ArraySize(log.recs); i++)
+      if (log.recs[i].stage == stage && log.recs[i].gate == gate)
+         c++;
+   return c;
+}
+
+string StateName(SetupState st)
+{
+   switch (st)
+   {
+      case SS_IDLE:           return "Idle";
+      case SS_PULLBACK:       return "Pullback";
+      case SS_SWEPT:          return "Swept";
+      case SS_MSS:            return "MSS";
+      case SS_FVG:            return "FVG";
+      case SS_RETEST_PENDING: return "RetestPending";
+      case SS_EXPIRED:        return "Expired";
+      case SS_SPENT:          return "Spent";
+      default:                return "Unknown";
+   }
+}
+
+// The canonical long chain: touch/pierce (bar 4) -> reclaim (bar 5) ->
+// MSS (bar 15, swing high 142) -> FVG [139,141] (bar 16) -> retest entry (bar 17).
+// All bars are well formed (low <= min(o,c), high >= max(o,c)).
+void BuildFullChain(Bar &out[])
+{
+   ArrayResize(out, 18);
+   SetBar(out[0],  120.0, 121.0, 119.0, 120.0);
+   SetBar(out[1],  120.0, 120.0, 115.0, 116.0);
+   SetBar(out[2],  116.0, 117.0, 110.0, 112.0);
+   SetBar(out[3],  112.0, 113.0, 104.0, 106.0);
+   SetBar(out[4],  106.0, 107.0,  99.0,  99.5);   // pierce POI low (100)
+   SetBar(out[5],   99.5, 101.0,  99.0, 100.5);   // reclaim -> Swept
+   SetBar(out[6],  101.0, 108.0, 100.5, 107.0);
+   SetBar(out[7],  107.0, 114.0, 106.0, 113.0);
+   SetBar(out[8],  113.0, 120.0, 112.0, 119.0);
+   SetBar(out[9],  119.0, 126.0, 118.0, 125.0);
+   SetBar(out[10], 125.0, 132.0, 124.0, 131.0);
+   SetBar(out[11], 131.0, 138.0, 130.0, 137.0);
+   SetBar(out[12], 137.0, 142.0, 136.0, 141.0);   // swing high 142
+   SetBar(out[13], 141.0, 141.0, 135.0, 138.0);
+   SetBar(out[14], 138.0, 139.0, 133.0, 136.0);
+   SetBar(out[15], 139.0, 154.0, 138.0, 152.0);   // MSS: close 152 > 142
+   SetBar(out[16], 152.0, 158.0, 141.0, 156.0);   // FVG [139,141]
+   SetBar(out[17], 138.0, 142.0, 137.0, 141.0);   // retest + bullish close in zone -> entry
+   StampBars(out, 18, D'2026.01.05 00:00', 300);
+}
+
+// ---------------------------------------------------------------------------
+// TestSweepRequiresReclaim
+//
+// A low pierces the POI low (100) but later bars never close back above it, so
+// the setup must not reach Swept and must not emit an entry. The control appends
+// a reclaim bar and must reach Swept, proving the fixture would have swept.
+// ---------------------------------------------------------------------------
+void TestSweepRequiresReclaim()
+{
+   BeginTest("TestSweepRequiresReclaim");
+
+   const datetime t0 = D'2026.01.05 00:00';
+
+   Bar neg[];
+   ArrayResize(neg, 6);
+   SetBar(neg[0], 120.0, 121.0, 119.0, 120.0);
+   SetBar(neg[1], 120.0, 120.0, 115.0, 116.0);
+   SetBar(neg[2], 116.0, 117.0, 104.0, 106.0);
+   SetBar(neg[3], 106.0, 107.0,  99.0,  99.5);   // pierce, close stays below 100
+   SetBar(neg[4],  99.5, 101.0,  99.0,  99.5);   // no reclaim
+   SetBar(neg[5],  99.0, 100.5, 98.5,  99.0);    // no reclaim
+   StampBars(neg, 6, t0, 300);
+
+   Bar m15[];
+   POI poi = TestPOI();
+   Config cfg = TestCfg(100);
+   GateLog log;
+   ArrayResize(log.recs, 0);
+
+   Setup s;
+   InitSetup(s);
+   RunBars(s, neg, m15, poi, cfg, log);
+
+   if (s.state == SS_SWEPT)
+   {
+      Fail("pierced the POI low with no reclaim: state must not be Swept, got " + StateName(s.state));
+      EndTest();
+      return;
+   }
+   if (s.entryTaken || CountGate(log, "Retest", "Entry") > 0)
+   {
+      Fail("a pierce without a reclaim must not enter");
+      EndTest();
+      return;
+   }
+
+   // Control: same chain plus a reclaim bar -> Swept.
+   Bar ctrl[];
+   ArrayResize(ctrl, 7);
+   for (int k = 0; k < 6; k++)
+      ctrl[k] = neg[k];
+   SetBar(ctrl[6], 99.0, 101.0, 99.5, 100.5);
+   StampBars(ctrl, 7, t0, 300);
+
+   Setup s2;
+   InitSetup(s2);
+   GateLog log2;
+   ArrayResize(log2.recs, 0);
+   RunBars(s2, ctrl, m15, poi, cfg, log2);
+
+   if (s2.state != SS_SWEPT)
+   {
+      Fail("control: with a reclaim the setup must reach Swept, got " + StateName(s2.state));
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// TestMSSNeedsDisplacement
+//
+// A bar closes above the post-sweep swing high but the overshoot is tiny vs a
+// large ATR, so it is not an MSS (state stays Swept). The control closes far
+// enough that displacement >= minDisplacementAtr * ATR, producing MSS at bar 12.
+// ATR is measured on the prior bars so the signal bar cannot inflate itself.
+// ---------------------------------------------------------------------------
+void TestMSSNeedsDisplacement()
+{
+   BeginTest("TestMSSNeedsDisplacement");
+
+   const datetime t0 = D'2026.01.05 00:00';
+
+   Bar bars[];
+   ArrayResize(bars, 13);
+   SetBar(bars[0],  120.0, 121.0, 119.0, 120.0);
+   SetBar(bars[1],  120.0, 120.0, 115.0, 116.0);
+   SetBar(bars[2],  116.0, 117.0, 110.0, 112.0);
+   SetBar(bars[3],  112.0, 113.0, 104.0, 106.0);
+   SetBar(bars[4],  106.0, 107.0,  99.0,  99.5);   // pierce
+   SetBar(bars[5],   99.5, 101.0,  99.0, 100.5);   // reclaim -> Swept
+   SetBar(bars[6],  101.0, 110.0, 100.5, 109.0);
+   SetBar(bars[7],  109.0, 115.0, 108.0, 114.0);
+   SetBar(bars[8],  114.0, 120.0, 113.0, 119.0);
+   SetBar(bars[9],  119.0, 130.0, 118.0, 125.0);   // swing high 130
+   SetBar(bars[10], 125.0, 126.0, 117.0, 120.0);
+   SetBar(bars[11], 120.0, 121.0, 116.0, 118.0);
+   SetBar(bars[12], 130.5, 131.2, 130.3, 131.0);   // close +1.0 vs swing high
+   StampBars(bars, 13, t0, 300);
+
+   Bar m15[];
+   POI poi = TestPOI();
+   Config cfg = TestCfg(100);
+   GateLog log;
+   ArrayResize(log.recs, 0);
+
+   Setup s;
+   InitSetup(s);
+   RunBars(s, bars, m15, poi, cfg, log);
+
+   if (s.state != SS_SWEPT)
+   {
+      Fail("small displacement vs ATR must not produce MSS; got " + StateName(s.state));
+      EndTest();
+      return;
+   }
+   if (s.entryTaken || CountGate(log, "Retest", "Entry") > 0)
+   {
+      Fail("the near-miss MSS bar must not enter");
+      EndTest();
+      return;
+   }
+
+   // Control: same chain, MSS bar closes 140 (displacement 10 > ATR ~7).
+   bars[12].o = 130.5;
+   bars[12].h = 141.0;
+   bars[12].l = 130.3;
+   bars[12].c = 140.0;
+
+   Setup s2;
+   InitSetup(s2);
+   GateLog log2;
+   ArrayResize(log2.recs, 0);
+   RunBars(s2, bars, m15, poi, cfg, log2);
+
+   if (s2.state != SS_MSS || s2.mssBar != 12)
+   {
+      Fail("control: strong displacement must produce MSS at bar 12, got " + StateName(s2.state)
+           + " mssBar=" + IntegerToString(s2.mssBar));
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// TestFvgMitigated
+//
+// The full chain forms the FVG at bar 16 ([139,141]); a later bar closes through
+// the far side (143 > 141). The FVG must not be tradeable: the setup expires and
+// no entry is emitted.
+// ---------------------------------------------------------------------------
+void TestFvgMitigated()
+{
+   BeginTest("TestFvgMitigated");
+
+   const datetime t0 = D'2026.01.05 00:00';
+
+   Bar base[];
+   BuildFullChain(base);
+
+   Bar mit[];
+   ArrayResize(mit, 18);
+   for (int k = 0; k < 18; k++)
+      mit[k] = base[k];
+   SetBar(mit[17], 141.0, 145.0, 140.0, 143.0);   // close through the FVG top (141)
+   StampBars(mit, 18, t0, 300);
+
+   Bar m15[];
+   POI poi = TestPOI();
+   Config cfg = TestCfg(100);
+   GateLog log;
+   ArrayResize(log.recs, 0);
+
+   Setup s;
+   InitSetup(s);
+   RunBars(s, mit, m15, poi, cfg, log);
+
+   if (s.state != SS_EXPIRED)
+   {
+      Fail("a close through the FVG must kill the setup; got " + StateName(s.state));
+      EndTest();
+      return;
+   }
+   if (s.entryTaken || CountGate(log, "Retest", "Entry") > 0)
+   {
+      Fail("a mitigated FVG must not emit an entry");
+      EndTest();
+      return;
+   }
+   if (CountGate(log, "FVG", "Mitigated") < 1)
+   {
+      Fail("expected an FVG/Mitigated gate record");
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// TestExpiry
+//
+// The FVG forms at bar 16. Bars 17-20 trade into the zone but never close a
+// confirming entry inside it, so no entry trigger occurs. With
+// maxExpiryBars=3 the age passes the window at bar 20 -> Expired. The control
+// (maxExpiryBars=5) is still live at age 4 and must not expire or enter.
+// ---------------------------------------------------------------------------
+void TestExpiry()
+{
+   BeginTest("TestExpiry");
+
+   const datetime t0 = D'2026.01.05 00:00';
+
+   Bar base[];
+   BuildFullChain(base);
+
+   Bar exp[];
+   ArrayResize(exp, 21);
+   for (int k = 0; k < 18; k++)
+      exp[k] = base[k];
+   SetBar(exp[17], 156.0, 157.0, 137.0, 138.0);  // touch, close below zone, no confirm
+   SetBar(exp[18], 137.0, 138.0, 136.0, 137.0);
+   SetBar(exp[19], 137.0, 137.5, 135.0, 136.0);
+   SetBar(exp[20], 136.0, 136.5, 134.0, 135.0);  // age 4 > maxExpiryBars=3
+   StampBars(exp, 21, t0, 300);
+
+   Bar m15[];
+
+   POI poi3 = TestPOI();
+   Config cfg3 = TestCfg(3);
+   GateLog log3;
+   ArrayResize(log3.recs, 0);
+   Setup s3;
+   InitSetup(s3);
+   RunBars(s3, exp, m15, poi3, cfg3, log3);
+
+   if (s3.state != SS_EXPIRED)
+   {
+      Fail("no entry within maxExpiryBars must expire; got " + StateName(s3.state));
+      EndTest();
+      return;
+   }
+   if (CountGate(log3, "FVG", "Expiry") < 1)
+   {
+      Fail("expected an FVG/Expiry gate record");
+      EndTest();
+      return;
+   }
+   if (s3.entryTaken || CountGate(log3, "Retest", "Entry") > 0)
+   {
+      Fail("an expired setup must not enter");
+      EndTest();
+      return;
+   }
+
+   // Control: the same series with maxExpiryBars=5 is still live at age 4.
+   POI poi5 = TestPOI();
+   Config cfg5 = TestCfg(5);
+   GateLog log5;
+   ArrayResize(log5.recs, 0);
+   Setup s5;
+   InitSetup(s5);
+   RunBars(s5, exp, m15, poi5, cfg5, log5);
+
+   if (s5.state == SS_EXPIRED)
+   {
+      Fail("control: age 4 within maxExpiryBars=5 must not expire");
+      EndTest();
+      return;
+   }
+   if (s5.entryTaken || CountGate(log5, "Retest", "Entry") > 0)
+   {
+      Fail("a non-confirming retest must not enter");
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// TestStopoutSpendsSetup
+//
+// The chain enters once. After MarkSetupSpent (a stop-out / new position), the
+// caller resets the lifecycle to Idle but the POI stays spent: feeding a new
+// chain on the same POI must not produce a second entry. A fresh setup control
+// proves the chain itself still enters.
+// ---------------------------------------------------------------------------
+void TestStopoutSpendsSetup()
+{
+   BeginTest("TestStopoutSpendsSetup");
+
+   const datetime t0 = D'2026.01.05 00:00';
+
+   Bar full[];
+   BuildFullChain(full);
+
+   Bar m15[];
+   POI poi = TestPOI();
+   Config cfg = TestCfg(100);
+
+   // Control: a fresh POI/setup enters exactly once.
+   Setup ctrl;
+   InitSetup(ctrl);
+   GateLog logc;
+   ArrayResize(logc.recs, 0);
+   RunBars(ctrl, full, m15, poi, cfg, logc);
+   if (!ctrl.entryTaken || CountGate(logc, "Retest", "Entry") != 1)
+   {
+      Fail("control: the full chain must produce exactly one entry");
+      EndTest();
+      return;
+   }
+
+   // Real setup: enters once, then is stopped out (spent).
+   Setup s;
+   InitSetup(s);
+   GateLog log;
+   ArrayResize(log.recs, 0);
+   RunBars(s, full, m15, poi, cfg, log);
+   if (!s.entryTaken || CountGate(log, "Retest", "Entry") != 1)
+   {
+      Fail("setup should enter once on the full chain");
+      EndTest();
+      return;
+   }
+
+   MarkSetupSpent(s);
+   if (!s.spent || s.state != SS_SPENT)
+   {
+      Fail("MarkSetupSpent should set spent/Spent");
+      EndTest();
+      return;
+   }
+
+   // Caller resets the lifecycle to Idle; the spent POI flag must survive.
+   ResetSetup(s, 1);
+   if (!s.spent)
+   {
+      Fail("ResetSetup must preserve spent (no re-entry on a spent POI)");
+      EndTest();
+      return;
+   }
+
+   // A brand-new chain on the same POI must not enter.
+   RunBars(s, full, m15, poi, cfg, log);
+   if (CountGate(log, "Retest", "Entry") != 1)
+   {
+      Fail("a spent POI produced a second entry after a stop-out");
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
+// TestEntrySequence
+//
+// The scripted full chain must emit exactly one entry intent at the retest bar
+// (17). pullbackLow is checked independently as
+// min(low[sweepBar..retestBar]) - buffer, and slPrice must equal it for a BUY.
+// The swing level must be the MSS swing high (142).
+// ---------------------------------------------------------------------------
+void TestEntrySequence()
+{
+   BeginTest("TestEntrySequence");
+
+   const datetime t0 = D'2026.01.05 00:00';
+
+   Bar full[];
+   BuildFullChain(full);
+
+   Bar m15[];
+   POI poi = TestPOI();
+   Config cfg = TestCfg(100);
+   GateLog log;
+   ArrayResize(log.recs, 0);
+
+   Setup s;
+   InitSetup(s);
+   RunBars(s, full, m15, poi, cfg, log);
+
+   if (!s.lastDecision.valid)
+   {
+      Fail("full chain must emit an entry intent; lastDecision.valid=false");
+      EndTest();
+      return;
+   }
+   if (!s.entryTaken)
+   {
+      Fail("entryTaken should be set after the retest confirms");
+      EndTest();
+      return;
+   }
+   if (s.lastDecision.dir != DIR_BUY)
+   {
+      Fail("expected a BUY entry, got " + DirToString(s.lastDecision.dir));
+      EndTest();
+      return;
+   }
+   if (s.lastDecision.barIndex != 17)
+   {
+      Fail("entry barIndex should be 17 (the retest bar), got " + IntegerToString(s.lastDecision.barIndex));
+      EndTest();
+      return;
+   }
+   if (s.lastDecision.barTime != full[17].t)
+   {
+      Fail("entry barTime should be the retest bar time, got " + TimeToString(s.lastDecision.barTime)
+           + " expected " + TimeToString(full[17].t));
+      EndTest();
+      return;
+   }
+
+   int sweepBar = s.sweepBar;
+   int retestBar = s.lastDecision.barIndex;
+   if (sweepBar < 0 || retestBar < sweepBar)
+   {
+      Fail("invalid sweep/retest indices: sweepBar=" + IntegerToString(sweepBar)
+           + " retestBar=" + IntegerToString(retestBar));
+      EndTest();
+      return;
+   }
+
+   // Independent pullbackLow: min(low[sweepBar..retestBar]) - buffer.
+   double minLow = full[sweepBar].l;
+   for (int k = sweepBar + 1; k <= retestBar; k++)
+      minLow = MathMin(minLow, full[k].l);
+   double expected = minLow - cfg.pullbackLowBufferPoints;
+
+   if (MathAbs(s.lastDecision.pullbackLow - expected) > 1e-9)
+   {
+      Fail("pullbackLow should be min(low[" + IntegerToString(sweepBar) + ".."
+           + IntegerToString(retestBar) + "]) - buffer = " + DoubleToString(expected, 5)
+           + ", got " + DoubleToString(s.lastDecision.pullbackLow, 5));
+      EndTest();
+      return;
+   }
+   if (MathAbs(s.lastDecision.slPrice - expected) > 1e-9)
+   {
+      Fail("BUY slPrice should equal pullbackLow (" + DoubleToString(expected, 5)
+           + "), got " + DoubleToString(s.lastDecision.slPrice, 5));
+      EndTest();
+      return;
+   }
+   if (MathAbs(s.lastDecision.swingLevel - 142.0) > 1e-9)
+   {
+      Fail("swingLevel should be the MSS swing high 142, got "
+           + DoubleToString(s.lastDecision.swingLevel, 5));
+      EndTest();
+      return;
+   }
+   if (CountGate(log, "Retest", "Entry") != 1)
+   {
+      Fail("expected exactly one Entry log record, got "
+           + IntegerToString(CountGate(log, "Retest", "Entry")));
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
 // Summary.
 // ---------------------------------------------------------------------------
 bool RunAll()
@@ -736,6 +1318,13 @@ bool RunAll()
 
    TestPOIFVG();
    TestPullbackInvalidation();
+
+   TestSweepRequiresReclaim();
+   TestMSSNeedsDisplacement();
+   TestFvgMitigated();
+   TestExpiry();
+   TestStopoutSpendsSetup();
+   TestEntrySequence();
 
    int passed = 0;
    for (int i = 0; i < g_n; i++)
