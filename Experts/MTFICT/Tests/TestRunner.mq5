@@ -2212,6 +2212,17 @@ void TestDailyCounter()
       return;
    }
 
+   // Fail-closed sentinel: the broker returns INT_MAX from TradesToday() when
+   // HistorySelect fails, and the pure gate must block on it (a failed read must
+   // not look like 0 trades). The broker-side HistorySelect I/O itself is not
+   // unit-testable here; this pins the contract the sentinel feeds.
+   if (CanEnterTodayFromSource(INT_MAX, false, 5))
+   {
+      Fail("CanEnterTodayFromSource must block on the fail-closed sentinel INT_MAX");
+      EndTest();
+      return;
+   }
+
    // Daily loss: day-start equity 10000, 2% cap = 200.
    if (!DailyLossLimitHitFromSource(10000.0, 9800.0, 0.02))
    {

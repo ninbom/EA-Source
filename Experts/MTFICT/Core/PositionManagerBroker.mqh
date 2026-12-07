@@ -106,16 +106,29 @@ double PM_DayStartEquity()
 // Daily caps (broker reads; the pure logic is in PositionManager.mqh and is
 // unit-tested by TestDailyCounter).
 // ---------------------------------------------------------------------------
-int TradesToday()
+// Count this EA's closed positions today. Returns false (and fails CLOSED) if
+// the history cannot be read: a failed HistorySelect must not look like "zero
+// trades today" and let an entry through the daily trade cap. `count` is valid
+// only when true.
+// TradesToday() exposes the same fact as a scalar for callers that need one:
+// INT_MAX on failure, so trades >= maxTradesDay blocks. CanEnterNewPosition uses
+// the bool form so it can log the real reason instead of a sentinel.
+bool TradesTodayEx(int &count)
 {
    datetime dayStart = iTime(_Symbol, PERIOD_D1, 0);
    datetime now      = TimeCurrent();
 
    if (!HistorySelect(dayStart, now))
-      return 0;
+   {
+      Print("TradesTodayEx: HistorySelect failed (dayStart=", TimeToString(dayStart),
+            " now=", TimeToString(now), " err=", GetLastError(),
+            " - failing CLOSED (blocking new entries)");
+      count = -1;
+      return false;
+   }
 
    long ids[];
-   int  count = 0;
+   int  n = 0;
    int  total = HistoryDealsTotal();
 
    for (int i = 0; i < total; i++)
@@ -137,18 +150,27 @@ int TradesToday()
 
       long posId = HistoryDealGetInteger(deal, DEAL_POSITION_ID);
       bool seen = false;
-      for (int k = 0; k < count; k++)
+      for (int k = 0; k < n; k++)
       {
          if (ids[k] == posId) { seen = true; break; }
       }
       if (!seen)
       {
-         ArrayResize(ids, count + 1);
-         ids[count] = posId;
-         count++;
+         ArrayResize(ids, n + 1);
+         ids[n] = posId;
+         n++;
       }
    }
-   return count;
+   count = n;
+   return true;
+}
+
+int TradesToday()
+{
+   int c = -1;
+   if (!TradesTodayEx(c))
+      return INT_MAX;   // fail-closed sentinel; see CanEnterNewPosition
+   return c;
 }
 
 bool DailyLossLimitHit()
@@ -171,7 +193,13 @@ bool CanEnterNewPosition(string &reason)
       return false;
    }
 
-   int trades = TradesToday();
+   int trades = -1;
+   if (!TradesTodayEx(trades))
+   {
+      // History unreadable: fail CLOSED (do not let the cap look satisfied).
+      reason = "daily trade cap: history unreadable (failing CLOSED)";
+      return false;
+   }
    if (trades >= g_pm_maxTradesDay)
    {
       reason = "daily trade cap reached: " + IntegerToString(trades) + "/" + IntegerToString(g_pm_maxTradesDay);
