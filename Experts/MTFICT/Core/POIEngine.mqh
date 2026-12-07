@@ -130,8 +130,12 @@ void DetectPOIs(const Bar &bars[], POI &out[])
          {
             out[count].bullish = false;
             out[count].kind    = POI_ORDER;
-            out[count].top     = bars[ob].l;
-            out[count].bottom  = bars[ob].h;
+            // Bearish OB zone = the bullish candle's range: top = upper (high),
+            // bottom = lower (low) — same orientation as the bullish OB. (This was
+            // inverted: top=low/bottom=high, which broke the struct invariant and
+            // made bearish mitigation test `close > low`, flagging OBs immediately.)
+            out[count].top     = bars[ob].h;
+            out[count].bottom  = bars[ob].l;
             out[count].bornBar = ob;
             out[count].mitigated = false;
             count++;

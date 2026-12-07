@@ -941,6 +941,54 @@ void TestPOIMitigation()
 }
 
 // ---------------------------------------------------------------------------
+// TestPOIBearishOB
+//
+// Regression: a bearish order block must keep the struct orientation (top = the
+// candle's high / upper edge, bottom = its low / lower edge), same as the bullish
+// OB. Before the fix the bearish OB swapped them (top=low, bottom=high), which
+// broke the invariant and made bearish mitigation test `close > low` (flagging
+// bearish OBs as mitigated almost immediately). This test fails on that inversion.
+// ---------------------------------------------------------------------------
+void TestPOIBearishOB()
+{
+   BeginTest("TestPOIBearishOB");
+
+   // bar0 is the bullish OB candle; bars 1-2 form a bearish gap below its low.
+   Bar bars[3];
+   SetBar(bars[0], 100.0, 101.0, 99.5, 100.5);   // bullish OB candle: high 101, low 99.5
+   SetBar(bars[1], 100.5, 100.8, 100.0, 100.3);   // context
+   SetBar(bars[2],  99.0,  99.0, 98.0,  98.5);    // bearish FVG: bar2.h(99.0) < bar0.l(99.5)
+   StampBars(bars, 3, D'2026.01.05 00:00', 300);
+
+   POI pois[];
+   DetectPOIs(bars, pois);
+
+   int obIdx = -1;
+   for (int i = 0; i < ArraySize(pois); i++)
+      if (pois[i].kind == POI_ORDER && !pois[i].bullish)
+         obIdx = i;
+
+   if (obIdx < 0)
+   {
+      Fail("no bearish order block detected");
+      EndTest();
+      return;
+   }
+
+   // Zone must be the candle's true range: top=high(101.0), bottom=low(99.5), top>=bottom.
+   if (MathAbs(pois[obIdx].top - 101.0) > 0.01 || MathAbs(pois[obIdx].bottom - 99.5) > 0.01
+       || pois[obIdx].top < pois[obIdx].bottom)
+   {
+      Fail("bearish OB zone inverted: top=" + DoubleToString(pois[obIdx].top, 5)
+           + " bottom=" + DoubleToString(pois[obIdx].bottom, 5) + " (expected 101.0 / 99.5)");
+      EndTest();
+      return;
+   }
+
+   EndTest();
+}
+
+// ---------------------------------------------------------------------------
 // TestSweepRequiresReclaim
 //
 // A low pierces the POI low (100) but later bars never close back above it, so
@@ -1631,6 +1679,7 @@ bool RunAll()
    TestPOIFVG();
    TestPullbackInvalidation();
    TestPOIMitigation();
+   TestPOIBearishOB();
 
    TestSweepRequiresReclaim();
    TestMSSNeedsDisplacement();
