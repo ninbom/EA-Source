@@ -82,6 +82,32 @@ syntax/portability only — no algorithm change was made in this pass.
 PARTNER STILL MUST: open the ex5 in MetaEditor on a configured terminal (or
 run build-test.cmd) to execute TestRunner and confirm 7/7 PASS at runtime.
 
+## Runtime gate — account connected, run attempted, blocked by MT5 GUI trigger
+
+Account IS connected and trading is enabled (terminal log 20261207.log):
+  '416615848': trading has been enabled, demo account - hedging mode
+  synchronized: 1 positions, 0 orders, 359 symbols, 0 spreads
+So the earlier "no account" excuse is gone; the account was the missing piece.
+
+Attempted unattended backtest of TestRunner.ex5 and could NOT get it to run:
+- terminal64/metatester64 are GUI-first; /tester opens the Strategy Tester
+  DIALOG but does not auto-execute. No Tester\logs output, no report, no
+  child backtest process is ever spawned without a human pressing Start.
+- /portable was the original blocker (redirected to an empty data dir);
+  corrected by copying TestRunner.ex5 into the real data dir
+  (.../D0E8209F.../MQL5/Experts/MTFICT/Tests/) and dropping /portable.
+- With the correct path and account active, the tester still waits at the
+  start dialog. This is an MT5 GUI constraint, not a code defect.
+
+EVIDENCE STATUS: compile PASSES (0 errors, 0 warnings, ex5 rebuilt).
+RUNTIME (7 tests) REMAINS UNVERIFIED — needs the tester started by a human
+(or an automation tool that drives the dialog). Re-run via build-test.cmd,
+or in MetaEditor: open TestRunner.mq5 -> Strategy Tester -> Start.
+
+Note: orphan metatester64 PID 7540 (from the abandoned 19:24 attempt) is
+non-responsive and cannot be killed; it runs no test and writes no logs.
+
+
 ## Task 2: Swings, HH/HL, bias gate — COMPLETE
 
 - Red test committed first (TestSwings, TestBiasHHHL, TestBiasAgrees in TestRunner.mq5).
