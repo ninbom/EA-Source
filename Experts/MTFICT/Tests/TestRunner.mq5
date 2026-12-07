@@ -1,4 +1,4 @@
-// TestRunner.mq5 — synthetic-series test harness (Task 1).
+// TestRunner.mq5 ??synthetic-series test harness (Task 1).
 //
 // Runs standalone in the MT5 strategy tester: compile into Experts/MTFICT/Tests/TestRunner.mq5,
 // attach to a DEMO chart, press Start. Every test prints PASS/FAIL to the Experts log and to
@@ -82,8 +82,8 @@ void TestClosedOnly()
    }
 
    // now = forming bar open time (it has not closed yet).
-   Bar[] out;
-   if (!BuildClosedSeries(raw, 10, M5, newest, out))
+   Bar out[];
+   if (!BuildClosedSeries(raw, 10, PERIOD_M5, newest, out))
    {
       Fail("BuildClosedSeries(10) with a forming bar present should succeed");
       EndTest();
@@ -165,8 +165,8 @@ void TestNoFormingBarStillReturnsCount()
    // now well past the last bar's close.
    datetime now = lastClosedTime + step + 60;
 
-   Bar[] out;
-   if (!BuildClosedSeries(raw, 6, M15, now, out))
+   Bar out[];
+   if (!BuildClosedSeries(raw, 6, PERIOD_M15, now, out))
    {
       Fail("BuildClosedSeries(6) with all bars closed should succeed");
       EndTest();
@@ -225,11 +225,11 @@ void TestNotEnoughBars()
 
    datetime now = lastClosedTime + step + 60;
 
-   Bar[] out;
+   Bar out[];
    ArrayResize(out, 7);
    for (int i = 0; i < 7; i++) out[i].t = -1;   // poison the output
 
-   if (BuildClosedSeries(raw, 6, M1, now, out))   // 6 requested, 5 exist
+   if (BuildClosedSeries(raw, 6, PERIOD_M1, now, out))   // 6 requested, 5 exist
    {
       Fail("BuildClosedSeries(6) with 5 bars available should have failed");
       EndTest();
@@ -279,8 +279,8 @@ void TestBoundaryAtExactClose()
 
    // now == barTime + step exactly: the newest bar closes exactly at `now`.
    // Rule: closed when time + period <= now, so it is closed.
-   Bar[] out;
-   if (!BuildClosedSeries(raw, 3, M5, barTime + step, out))
+   Bar out[];
+   if (!BuildClosedSeries(raw, 3, PERIOD_M5, barTime + step, out))
    {
       Fail("bar closing exactly at `now` should count as closed (time + period <= now)");
       EndTest();
@@ -294,8 +294,8 @@ void TestBoundaryAtExactClose()
    }
 
    // One second earlier it is still forming and must be excluded.
-   Bar[] out2;
-   if (BuildClosedSeries(raw, 3, M5, barTime + step - 1, out2))
+   Bar out2[];
+   if (BuildClosedSeries(raw, 3, PERIOD_M5, barTime + step - 1, out2))
    {
       Fail("bar still forming one second before its close must be excluded, but 3 closed bars were returned");
       EndTest();
@@ -328,7 +328,7 @@ void TestSwings()
    hArr[4] = 110.0;   // high spike at 4
    lArr[8] = 90.0;    // low spike at 8
 
-   Bar[] bars;
+   Bar bars[];
    ArrayResize(bars, n);
    for (int i = 0; i < n; i++)
    {
@@ -339,7 +339,7 @@ void TestSwings()
       bars[i].c   = 100.0;
    }
 
-   Swing[] sw;
+   Swing sw[];
    if (!FindSwings(bars, pivotBars, sw))
    {
       Fail("FindSwings should return true for 12 bars");
@@ -369,14 +369,14 @@ void TestSwings()
    }
 
    // Truncated to 5 bars (0..4): peak@4 needs index 6, so it must NOT appear.
-   Bar[] b5;
+   Bar b5[];
    ArrayResize(b5, 5);
    for (int i = 0; i < 5; i++)
    {
       b5[i].t = bars[i].t; b5[i].o = bars[i].o; b5[i].h = bars[i].h;
       b5[i].l = bars[i].l; b5[i].c = bars[i].c;
    }
-   Swing[] sw5;
+   Swing sw5[];
    FindSwings(b5, pivotBars, sw5);
    for (int i = 0; i < ArraySize(sw5); i++)
    {
@@ -389,14 +389,14 @@ void TestSwings()
    }
 
    // Truncated to 7 bars (0..6): peak@4 now confirmable (needs up to 6).
-   Bar[] b7;
+   Bar b7[];
    ArrayResize(b7, 7);
    for (int i = 0; i < 7; i++)
    {
       b7[i].t = bars[i].t; b7[i].o = bars[i].o; b7[i].h = bars[i].h;
       b7[i].l = bars[i].l; b7[i].c = bars[i].c;
    }
-   Swing[] sw7;
+   Swing sw7[];
    FindSwings(b7, pivotBars, sw7);
    bool peak7 = false;
    for (int i = 0; i < ArraySize(sw7); i++)
@@ -409,14 +409,14 @@ void TestSwings()
    }
 
    // Truncated to 10 bars (0..9): trough@8 needs index 10, so it must NOT appear.
-   Bar[] b10;
+   Bar b10[];
    ArrayResize(b10, 10);
    for (int i = 0; i < 10; i++)
    {
       b10[i].t = bars[i].t; b10[i].o = bars[i].o; b10[i].h = bars[i].h;
       b10[i].l = bars[i].l; b10[i].c = bars[i].c;
    }
-   Swing[] sw10;
+   Swing sw10[];
    FindSwings(b10, pivotBars, sw10);
    for (int i = 0; i < ArraySize(sw10); i++)
    {
@@ -434,7 +434,7 @@ void TestSwings()
 // Builds a swing list from (isHigh, price) pairs and appends them to `out`.
 // Uses an out-parameter because MQL5 cannot pass a function-returned array as an
 // argument to a function expecting an array reference.
-void MakeSwings(const bool isHigh[], const double prices[], int n, Swing[] &out)
+void MakeSwings(const bool &isHigh[], const double &prices[], int n, Swing &out[])
 {
    ArrayResize(out, n);
    for (int i = 0; i < n; i++)
@@ -461,7 +461,7 @@ void TestBiasHHHL()
    bool bh[4] = {false, true, false, true};        // low, high, low, high
    double bp[4] = {100.0, 110.0, 105.0, 115.0};    // l1=100,h1=110,l2=105,h2=115
    Bias b1;
-   Swing[] sw_b1; MakeSwings(bh, bp, 4, sw_b1); ComputeBias(sw_b1, b1);
+   Swing sw_b1[]; MakeSwings(bh, bp, 4, sw_b1); ComputeBias(sw_b1, b1);
    if (!b1.valid || b1.dir != DIR_BUY)
    {
       Fail("bullish HL+HH: expected valid BUY, got valid=" + (b1.valid ? "true" : "false")
@@ -474,7 +474,7 @@ void TestBiasHHHL()
    bool sh[4] = {false, true, false, true};
    double sp[4] = {100.0, 110.0, 95.0, 105.0};     // l1=100,h1=110,l2=95,h2=105
    Bias b2;
-   Swing[] sw_b2; MakeSwings(sh, sp, 4, sw_b2); ComputeBias(sw_b2, b2);
+   Swing sw_b2[]; MakeSwings(sh, sp, 4, sw_b2); ComputeBias(sw_b2, b2);
    if (!b2.valid || b2.dir != DIR_SELL)
    {
       Fail("bearish LL+LH: expected valid SELL, got valid=" + (b2.valid ? "true" : "false")
@@ -487,7 +487,7 @@ void TestBiasHHHL()
    bool mh[4] = {false, true, false, true};
    double mp[4] = {100.0, 110.0, 95.0, 115.0};     // h2=115 > h1=110 (HH), l2=95 < l1=100 (lower low)
    Bias b3;
-   Swing[] sw_b3; MakeSwings(mh, mp, 4, sw_b3); ComputeBias(sw_b3, b3);
+   Swing sw_b3[]; MakeSwings(mh, mp, 4, sw_b3); ComputeBias(sw_b3, b3);
    if (!b3.valid || b3.dir != DIR_NONE)
    {
       Fail("mixed HH+lower low: expected valid neutral, got valid=" + (b3.valid ? "true" : "false")
@@ -506,7 +506,7 @@ void TestBiasHHHL()
    bool ih[2] = {false, true};
    double ip[2] = {100.0, 110.0};
    Bias b4;
-   Swing[] sw_b4; MakeSwings(ih, ip, 2, sw_b4); ComputeBias(sw_b4, b4);
+   Swing sw_b4[]; MakeSwings(ih, ip, 2, sw_b4); ComputeBias(sw_b4, b4);
    if (b4.valid)
    {
       Fail("insufficient swings: expected valid=false");
@@ -537,12 +537,12 @@ void TestBiasAgrees()
 
    bool bh[4] = {false, true, false, true};
    double bp[4] = {100.0, 110.0, 105.0, 115.0};   // bullish
-   Swing[] sw_h4; MakeSwings(bh, bp, 4, sw_h4); Bias h4; ComputeBias(sw_h4, h4);
+   Swing sw_h4[]; MakeSwings(bh, bp, 4, sw_h4); Bias h4; ComputeBias(sw_h4, h4);
    if (!h4.valid || h4.dir != DIR_BUY) { Fail("setup: h4 should be bullish"); EndTest(); return; }
 
    bool sh[4] = {false, true, false, true};
    double sp[4] = {100.0, 110.0, 95.0, 105.0};    // bearish
-   Swing[] sw_h1; MakeSwings(sh, sp, 4, sw_h1); Bias h1; ComputeBias(sw_h1, h1);
+   Swing sw_h1[]; MakeSwings(sh, sp, 4, sw_h1); Bias h1; ComputeBias(sw_h1, h1);
    if (!h1.valid || h1.dir != DIR_SELL) { Fail("setup: h1 should be bearish"); EndTest(); return; }
 
    // Conflict.
@@ -574,7 +574,7 @@ void TestBiasAgrees()
    // Mixed (valid but neutral) must block.
    bool mh[4] = {false, true, false, true};
    double mp[4] = {100.0, 110.0, 95.0, 115.0};
-   Swing[] sw_h1m; MakeSwings(mh, mp, 4, sw_h1m); Bias h1m; ComputeBias(sw_h1m, h1m);
+   Swing sw_h1m[]; MakeSwings(mh, mp, 4, sw_h1m); Bias h1m; ComputeBias(sw_h1m, h1m);
    if (!h1m.valid || h1m.dir != DIR_NONE) { Fail("setup: h1m should be valid neutral"); EndTest(); return; }
    allowed = true; why = "";
    BiasAgrees(h4, h1m, allowed, why);
@@ -588,7 +588,7 @@ void TestBiasAgrees()
    // Invalid bias must block.
    bool ih[2] = {false, true};
    double ip[2] = {100.0, 110.0};
-   Swing[] sw_h1i; MakeSwings(ih, ip, 2, sw_h1i); Bias h1i; ComputeBias(sw_h1i, h1i);
+   Swing sw_h1i[]; MakeSwings(ih, ip, 2, sw_h1i); Bias h1i; ComputeBias(sw_h1i, h1i);
    if (h1i.valid) { Fail("setup: h1i should be invalid"); EndTest(); return; }
    allowed = true; why = "";
    BiasAgrees(h4, h1i, allowed, why);
@@ -628,7 +628,7 @@ bool RunAll()
 
    for (int i = 0; i < g_n; i++)
       if (!g_tests[i].pass)
-         PrintFormat("  FAILED: %s — %s", g_tests[i].name, g_tests[i].detail);
+         PrintFormat("  FAILED: %s ??%s", g_tests[i].name, g_tests[i].detail);
 
    return (passed == g_n);
 }
@@ -638,3 +638,4 @@ void OnStart()
    bool ok = RunAll();
    Print(ok ? "SUITE PASSED" : "SUITE FAILED");
 }
+

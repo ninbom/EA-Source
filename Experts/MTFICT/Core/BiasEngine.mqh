@@ -23,7 +23,7 @@ struct Bias
 
 // Reads structure from confirmed swings, newest-first, looking for the most recent
 // two swing lows and the most recent two swing highs.
-bool ComputeBias(const Swing[] swings, Bias &out)
+bool ComputeBias(const Swing &swings[], Bias &out)
 {
    out.valid = false;
    out.dir   = DIR_NONE;
@@ -94,7 +94,7 @@ bool ComputeBias(const Swing[] swings, Bias &out)
 // The H4/H1 agreement gate. Allowed only when BOTH biases are valid and directional
 // and they agree. On any failure, `why` carries both biases so the log shows what
 // the two timeframes actually said.
-bool BiasAgrees(const Bias h4, const Bias h1, bool &allowed, string &why)
+bool BiasAgrees(const Bias &h4, const Bias &h1, bool &allowed, string &why)
 {
    allowed = false;
 

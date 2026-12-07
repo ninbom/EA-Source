@@ -2,3 +2,5 @@ MetaTrader/
 .metaeditor/
 .superpowers/
 *.exe
+*.ex5
+build.log

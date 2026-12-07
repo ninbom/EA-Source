@@ -29,7 +29,7 @@
 // the first closed bar of the new period, and dropping by index would silently drop it.
 // ---------------------------------------------------------------------------
 bool BuildClosedSeries(const MqlRates &raw[], int closedCount, ENUM_TIMEFRAMES tf,
-                      datetime now, Bar[] &out)
+                      datetime now, Bar &out[])
 {
    if (closedCount <= 0)
       return false;
@@ -67,7 +67,11 @@ bool BuildClosedSeries(const MqlRates &raw[], int closedCount, ENUM_TIMEFRAMES t
    {
       // k = 0 is the oldest kept bar; it sits at the far end of the kept window.
       int src = start + (closedCount - 1 - k);
-      out[k]  = Bar(raw[src].time, raw[src].open, raw[src].high, raw[src].low, raw[src].close);
+      out[k].t    = raw[src].time;
+      out[k].o    = raw[src].open;
+      out[k].h    = raw[src].high;
+      out[k].l    = raw[src].low;
+      out[k].c    = raw[src].close;
    }
    return true;
 }
@@ -96,7 +100,7 @@ public:
 
    // Fills `out` with the newest `count` closed bars, oldest-first.
    // Returns false when fewer than `count` closed bars exist.
-   bool GetClosed(Bar[] &out, int count)
+   bool GetClosed(Bar &out[], int count)
    {
       if (!m_inited)
          return false;
@@ -119,7 +123,7 @@ public:
 
    datetime LastCloseTime()
    {
-      Bar[] tmp;
+      Bar tmp[];
       if (!GetClosed(tmp, 1))
          return 0;
       return tmp[ArraySize(tmp) - 1].t;

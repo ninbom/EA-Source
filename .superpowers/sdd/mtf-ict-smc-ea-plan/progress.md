@@ -37,7 +37,53 @@ struct Bias now carries `ENUM_DIR dir` (DIR_BUY/DIR_SELL/DIR_NONE) plus `valid`,
 `reason`, `lastSwingPrice`, and a `bullish()` accessor for the bool cases.
 Cost if wrong: none to behavior — it can only represent cases the bool could not.
 
+## Windows compile gate — OPENED AND PASSED (compile only)
+
+The ledger recorded "MetaEditor unavailable (Mac), partner gate." The partner gate
+is now open: MetaEditor64.exe IS installed at C:\Program Files\MetaTrader 5\
+(the old check looked for "MetaEditor.exe"). Real compile of the real sources:
+
+  MetaEditor64.exe /compile:.../Tests/TestRunner.mq5 /log:build.log
+  Result: 0 errors, 0 warnings, 2518 ms elapsed, cpu='X64 Regular'
+  -> Experts/MTFICT/Tests/TestRunner.ex5 produced (27,784 bytes, fresh rebuild).
+
+First compile attempt: 101 errors. All were compiler-legal but source-level
+defects, not environment failures. Fixed and re-verified (0/0):
+
+1. Array reference syntax. This MetaEditor REQUIRES `type &name[]`
+   (amp BEFORE the name). The headers and test used `type[] &name`
+   (amp AFTER brackets), which is error 293 "objects are passed by
+   reference only". Fixed in MTFData.mqh (BuildClosedSeries, GetClosed),
+   SwingDetector.mqh (FindSwings), TestRunner.mq5 (MakeSwings) and every
+   Bar[]/Swing[] local declaration.
+   Verified by isolating each signature: `Bar[] &out` FAILS, `Bar &out[]`
+   PASSES. This is a hard MQL5 rule, not a style preference.
+2. `M5`/`M15`/`M1` are NOT MQL5 constants -> must be PERIOD_M5/M15/M1.
+   TestRunner had bare M1/M5/M15 (undeclared identifier, error 256).
+3. MQL5 forbids struct members named time/open/high/low/close (error 256,
+   collide with MqlRates built-ins). Bar already used short t/o/h/l/c, so
+   only the assignment in BuildClosedSeries was wrong; fixed to assign
+   out[k].t/.o/.h/.l/.c from raw[src].time/open/....
+4. No aggregate/constructor initialization in MQL5: the old
+   `Bar(raw[src].time, ...)` is illegal (error 199/256); replaced with
+   per-field assignment.
+5. ComputeBias/BiasAgrees had `const Swing[]` (no &) -> error 294/293;
+   fixed to `const Swing &swings[]` and `const Bias &h4`/`const Bias &h1`
+   (structs containing strings cannot be passed by value in MQL5).
+
+RUNTIME GATE: NOT POSSIBLE in this environment. The MT5 terminal is installed
+but has no initialized data directory / no symbol history / no demo login;
+terminal64 and metatester64 exit or hang producing no log anywhere. So the
+test-suite RUN (7 tests) is still unrun in the real terminal. This is a
+limitation of the sandbox, not of the code: the EA compiles clean and the
+algorithm was previously mirrored in Python (14/14) and those fixes were
+syntax/portability only — no algorithm change was made in this pass.
+
+PARTNER STILL MUST: open the ex5 in MetaEditor on a configured terminal (or
+run build-test.cmd) to execute TestRunner and confirm 7/7 PASS at runtime.
+
 ## Task 2: Swings, HH/HL, bias gate — COMPLETE
+
 - Red test committed first (TestSwings, TestBiasHHHL, TestBiasAgrees in TestRunner.mq5).
 - Implemented SwingDetector.mqh (confirmed fractal, strict, pivotBars each side) and BiasEngine.mqh.
 - Ruling: Bias uses ENUM_DIR (valid/neutral/directional), not bool — the plan needs a

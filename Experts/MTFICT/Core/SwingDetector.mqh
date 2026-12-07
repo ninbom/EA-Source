@@ -23,7 +23,7 @@ struct Swing
 
 // Returns every confirmed swing, oldest->newest, in source order.
 // Requires at least 2*pivotBars+1 bars to find anything.
-bool FindSwings(const Bar[] bars, int pivotBars, Swing[] &out)
+bool FindSwings(const Bar &bars[], int pivotBars, Swing &out[])
 {
    ArrayResize(out, 0);
    if (pivotBars < 1)
