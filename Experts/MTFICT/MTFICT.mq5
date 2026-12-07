@@ -35,7 +35,7 @@
 // ---------------------------------------------------------------------------
 input string InpSymbol               = "";        // Symbol (empty = chart/_Symbol; layers are _Symbol-bound)
 input ulong  InpMagic                = 20261207;  // EA magic (must be non-zero)
-input double InpRiskPercent          = 1.0;       // Risk % of balance (0-100)
+input double InpRiskPercent          = 1.0;       // Risk % of balance (1-100)
 input double InpMaxDeviationPct      = 25.0;      // Max entry deviation from trigger, % of SL distance (0-100)
 input int    InpPivotBars            = 2;         // Swing pivot window (bars each side) for H4/H1 bias
 input double InpDisplacementAtr      = 1.0;       // MSS displacement, x ATR
@@ -331,8 +331,8 @@ int OnInit()
 {
    string err = "";
 
-   if (InpRiskPercent < 0.0 || InpRiskPercent > 100.0)
-      err = "risk % must be 0..100";
+   if (InpRiskPercent <= 0.0 || InpRiskPercent > 100.0)
+      err = "risk % must be > 0 and <= 100";
    else if (InpMaxDeviationPct < 0.0 || InpMaxDeviationPct > 100.0)
       err = "max deviation % must be 0..100";
    else if (InpPivotBars < 1)
