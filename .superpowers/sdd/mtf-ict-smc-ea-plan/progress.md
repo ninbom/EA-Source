@@ -107,6 +107,24 @@ or in MetaEditor: open TestRunner.mq5 -> Strategy Tester -> Start.
 Note: orphan metatester64 PID 7540 (from the abandoned 19:24 attempt) is
 non-responsive and cannot be killed; it runs no test and writes no logs.
 
+## 2-agent tester run (user added MetaTester agents) — agents up, NO TEST DISPATCHED
+
+User added 2 agents. Verified via OS/log evidence (not agent reports):
+- Manager log 20261207.log: MetaTester-1 (port 2000) and MetaTester-2 (port 2001)
+  installed and STARTED 19:40:46-19:40:50 ("service ... started in 3843 ms").
+- Both agent logs (C:\Program Files\MetaTrader 5\Tester\Agent-0.0.0.0-200X\logs\)
+  show ONLY startup -> "initialization finished". No test dispatched.
+- No Tester\logs output in the data dir, no MQL5\Files artifacts, no .csv/.json
+  reports, no process with non-zero CPU doing a backtest. The two metatester64
+  PIDs from 19:40:46 have 0 CPU / no command line (idle/hung spawns).
+- Manager log ends at 19:45:36 with a cloud-network "account not specified"
+  probe; no run line after the service starts.
+
+CONCLUSION: the two agents are running but IDLE — nothing has been assigned to
+them. The runtime test suite is STILL NOT EXECUTED. Needs a backtest actually
+submitted to an agent (via the terminal tester GUI, or the tester API), then
+results land in <data>/Tester/logs or MQL5\Files.
+
 
 ## Task 2: Swings, HH/HL, bias gate — COMPLETE
 
