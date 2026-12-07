@@ -644,14 +644,16 @@ void TestPOIFVG()
    POI pois[];
    DetectPOIs(bars, pois);
 
-   bool foundBull = false;
-   int bullCount = 0;
+   bool foundFVG = false;
+   int fvgCount = 0;
    for (i = 0; i < ArraySize(pois); i++)
    {
-      if (pois[i].bullish)
+      if (pois[i].kind == POI_FVG && pois[i].bullish)
       {
-         bullCount++;
-         foundBull = true;
+         fvgCount++;
+         foundFVG = true;
+         Print("    FVG zone: bottom=", DoubleToString(pois[i].bottom, 5),
+               " top=", DoubleToString(pois[i].top, 5));
          // zone must be [bar0.high, bar2.low] = [199.0, 199.8]
          if (MathAbs(pois[i].bottom - 199.0) > 0.01 || MathAbs(pois[i].top - 199.8) > 0.01)
          {
@@ -663,15 +665,15 @@ void TestPOIFVG()
       }
    }
 
-   if (!foundBull)
+   if (!foundFVG)
    {
       Fail("no bullish FVG detected in the 3-candle gap sequence");
       EndTest();
       return;
    }
-   if (bullCount != 1)
+   if (fvgCount != 1)
    {
-      Fail("expected exactly 1 bullish FVG, got " + IntegerToString(bullCount));
+      Fail("expected exactly 1 bullish FVG, got " + IntegerToString(fvgCount));
       EndTest();
       return;
    }
