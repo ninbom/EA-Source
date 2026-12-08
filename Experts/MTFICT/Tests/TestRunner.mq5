@@ -2843,6 +2843,10 @@ void BuildBullBiasBars(Bar &out[])
 }
 
 // Mirror image: lower highs 120@2, 115@6; lower lows 105@4, 100@8 -> SELL.
+// NOTE: bar4's high must be STRICTLY below bar6's high (114 < 115), otherwise
+// FindSwings' strict ">" drops bar6 as a swing high and the fixture yields only
+// one high -> ComputeBias returns invalid instead of a bearish bias, so the
+// H4/H1 conflict this fixture is meant to produce never happens.
 void BuildBearBiasBars(Bar &out[])
 {
    ArrayResize(out, 12);
@@ -2850,7 +2854,7 @@ void BuildBearBiasBars(Bar &out[])
    SetBar(out[1],  110, 112, 108, 110);
    SetBar(out[2],  110, 120, 112, 118);   // high 120
    SetBar(out[3],  115, 116, 113, 114);
-   SetBar(out[4],  114, 115, 105, 106);   // low 105
+   SetBar(out[4],  112, 114, 105, 106);   // low 105 (high 114 < bar6's 115)
    SetBar(out[5],  110, 112, 108, 110);
    SetBar(out[6],  110, 115, 112, 114);   // high 115
    SetBar(out[7],  113, 114, 112, 113);
